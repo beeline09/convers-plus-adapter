@@ -1,0 +1,4 @@
+volumes_worker.c:28:5:allDataEquals	4	static
+volumes_worker.c:38:6:volumesDoWork	8	static
+volumes_worker.c:55:6:sendVolumesData	8	static
+volumes_worker.c:86:5:getBaseVolume	16	static

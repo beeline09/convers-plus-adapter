@@ -1,0 +1,5 @@
+radio_worker.c:26:6:clearRds	16	static
+radio_worker.c:32:6:radioDoWork	8	static
+radio_worker.c:39:6:sendRDS	16	static
+radio_worker.c:88:6:jobRDS	16	static
+radio_worker.c:113:6:jobRadioModes	48	static

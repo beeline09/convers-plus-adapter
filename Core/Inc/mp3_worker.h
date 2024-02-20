@@ -1,0 +1,29 @@
+/*
+ * mp3_worker.h
+ *
+ *  Created on: Jul 1, 2020
+ *      Author: adiga
+ */
+
+#ifndef INC_MP3_WORKER_H_
+#define INC_MP3_WORKER_H_
+
+
+
+#endif /* INC_MP3_WORKER_H_ */
+
+
+
+#include "main.h"
+#include <math.h>
+
+uint16_t mp3_track_number;
+uint16_t mp3_track_count;
+
+
+
+void sendStandartPackets();
+void sendTracksCounterPacket();
+void sendTagsPacket();
+void sendOneTagPacket(uint16_t packetId, char byte3, uint8_t data[]);
+void mp3ClearTags();
