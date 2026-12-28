@@ -36,18 +36,19 @@
 
 * **STM32CubeIDE** — открыть проект `ConverPlusAdapter.ioc` (File → Import → Existing Projects), собрать (Project →
   Build Project). Прошивка, `.bin` и `.hex` появятся в `Debug/` (или `Release/`).
-* **Терминал** — компилятор `arm-none-eabi-gcc` с newlib-nano (пакет «GNU Tools for STM32», который ставится вместе с
-  CubeIDE, либо пакет `gcc-arm-none-eabi` вашего дистрибутива):
+* **Терминал** — компилятор `arm-none-eabi-gcc` с newlib-nano. Он есть в «GNU Tools for STM32» (ставится вместе с
+  CubeIDE) и в пакете `gcc-arm-none-eabi` Linux; у одноимённого пакета Homebrew файла `nano.specs` нет — на Mac
+  компилятор CubeIDE подставляется автоматически, если среда установлена.
 
   ```
   make                      # -Os, как конфигурация Release: build/Os/ConverPlusAdapter.{elf,bin,hex,map}
   make OPT=-O0              # как конфигурация Debug
-  make TOOLCHAIN=/путь/до/bin/arm-none-eabi-
+  make TOOLCHAIN=/путь/до/bin/arm-none-eabi-   # если компилятор не нашёлся сам
   make clean
   ```
 
-  Размер прошивки печатает `make` в конце: около 29,5 КБ Flash из 512 КБ у STM32F407 (с запасом и для STM32F105
-  с её 64 КБ) и около 17 КБ ОЗУ.
+  Если компилятор не годится, `make` останавливается с объяснением и подсказкой. Размер прошивки печатается в конце:
+  около 29,5 КБ Flash из 512 КБ у STM32F407 (с запасом и для STM32F105 с её 64 КБ) и около 17 КБ ОЗУ.
 
 ## Прошивка платы
 

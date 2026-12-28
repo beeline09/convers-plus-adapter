@@ -3,10 +3,20 @@
 #   make                         — прошивка в build/ (ConverPlusAdapter.elf, .bin, .hex, .map, размер)
 #   make OPT=-O0                 — как конфигурация Debug среды (по умолчанию -Os, как Release)
 #   make TOOLCHAIN=/путь/к/bin/arm-none-eabi-
-#   make clean
 #
-# Нужен arm-none-eabi-gcc с newlib-nano (specs nano.specs в поставке «GNU Tools for STM32» и в пакетах
-# arm-none-eabi-gcc Arch/Homebrew; в gcc-arm-none-eabi Debian/Ubuntu nano.specs ставится отдельно).
+# Нужен arm-none-eabi-gcc с newlib-nano (файл nano.specs). Он есть у «GNU Tools for STM32» — компилятора, который
+# ставится вместе с STM32CubeIDE, — и в пакетах gcc-arm-none-eabi Linux; у arm-none-eabi-gcc из Homebrew его нет.
+# Если у компилятора по умолчанию nano.specs не находится, а STM32CubeIDE установлена, берётся её компилятор.
+
+ifeq ($(TOOLCHAIN),)
+CUBE := $(shell ls -d /Applications/STM32CubeIDE*.app/Contents/Eclipse/plugins/com.st.stm32cube.ide.mcu.externaltools.gnu-tools-for-stm32.*/tools/bin 2>/dev/null | tail -1)
+ifneq ($(CUBE),)
+HAS_NANO := $(shell arm-none-eabi-gcc --specs=nano.specs -E -x c /dev/null >/dev/null 2>&1 && echo yes || echo no)
+ifeq ($(HAS_NANO),no)
+TOOLCHAIN := $(CUBE)/arm-none-eabi-
+endif
+endif
+endif
 
 TOOLCHAIN ?= arm-none-eabi-
 CC      := $(TOOLCHAIN)gcc
@@ -45,9 +55,15 @@ ASM_SOURCES := $(wildcard Core/Startup/*.s)
 OBJECTS := $(addprefix $(BUILD)/,$(C_SOURCES:.c=.o)) $(addprefix $(BUILD)/,$(ASM_SOURCES:.s=.o))
 DEPS    := $(OBJECTS:.o=.d)
 
-.PHONY: all clean size
+.PHONY: all clean size check-toolchain
 
-all: $(BUILD)/$(TARGET).bin $(BUILD)/$(TARGET).hex size
+all: check-toolchain $(BUILD)/$(TARGET).bin $(BUILD)/$(TARGET).hex size
+
+check-toolchain:
+	@$(CC) --specs=nano.specs -E -x c /dev/null >/dev/null 2>&1 || { \
+		echo "ОШИБКА: у компилятора $$(basename $(dir $(firstword $(CC)))) нет newlib-nano (nano.specs)." ; \
+		echo "Поставьте «GNU Tools for STM32» (идёт с STM32CubeIDE) или укажите путь: make TOOLCHAIN=/путь/к/bin/arm-none-eabi-" ; \
+		exit 2 ; }
 
 $(BUILD)/$(TARGET).elf: $(OBJECTS) $(LDSCRIPT) Makefile
 	@mkdir -p $(dir $@)
