@@ -1,0 +1,15 @@
+# commands that come faster than a turn of the loop: five packets within two milliseconds
+500 usb M1
+1000 usb RM1
+1001 usb RC3
+1002 usb RFF101.4
+1003 usb RRTest
+1004 usb NE1
+1005 usb NTLeft
+1006 usb NA10
+1500 dump burst_radio
+# one packet with two frames inside
+1500 usbraw 4D320D0D434E350D0D
+1600 usbraw 564D31320D0D
+1700 usbraw 564E330D0D
+1800 dump burst_mp3

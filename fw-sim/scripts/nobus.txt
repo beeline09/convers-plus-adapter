@@ -1,0 +1,8 @@
+# nobody answers on the bus, then the bus comes back
+0 ack 0
+200 usb M1
+300 usb RM1
+400 usb RFF101.4
+6200 dump bus_dead
+6200 ack 1
+9200 dump bus_back

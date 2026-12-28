@@ -1,0 +1,2 @@
+turns of the loop 58974, busy 4503.1 ms (93.8 %), asleep 0.0 ms, longest turn 57050 us, CAN1 tx 212 (refused 0), CAN2 tx 100, UART bytes lost 0,0, watchdog fed 0 missed 58974
+sim exit 0

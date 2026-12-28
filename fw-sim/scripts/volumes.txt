@@ -1,0 +1,9 @@
+500 usb VM12
+600 usb VN3
+700 usb VP5
+800 usb VV7
+900 usb VT9
+1000 bt VM30
+1100 bt VN0
+1200 usb VM31
+1300 dump volumes

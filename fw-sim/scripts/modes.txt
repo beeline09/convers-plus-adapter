@@ -1,0 +1,35 @@
+# every mode, the way the app switches them: off, radio, navigation, CD/MP3, AUX, Bluetooth, off
+500 usb M0
+3500 dump off
+3500 usb RM0
+3600 usb RFF101.5
+3700 usb RC7
+3800 usb RT1
+3900 usb RRАБВГДЕЁЖ
+4000 usb M1
+11500 dump radio
+11500 usb NE1
+11600 usb NTУлица Ленина, поворот направо
+11700 usb NA10
+11800 usb NB1.234
+11900 usb NM0
+19500 dump radio_nav
+19500 usb NE0
+22500 dump radio_after_nav
+22500 usb CTPМузыка
+22600 usb CTFTrack01
+22700 usb CTTПесня
+22800 usb CTAArtist-X
+22900 usb CTBAlbum
+23000 usb CN3
+23100 usb CC12
+23200 usb M2
+33200 dump mp3
+33200 usb CTPНовая папка
+36200 dump mp3_changed
+36200 usb M4
+46200 dump aux
+46200 usb M3
+50200 dump bluetooth
+50200 usb M0
+54200 dump off_again

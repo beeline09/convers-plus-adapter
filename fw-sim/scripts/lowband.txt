@@ -1,0 +1,9 @@
+# the low end of the FM band: there the double arithmetic of the original firmware cut the code of some
+# frequencies one 50 kHz step down, and the integer one does not
+500 usb M1
+600 usb RM3
+700 usb RFF76.1
+1600 usb RFF77.6
+2500 usb RFF81.6
+3400 usb RFF81.7
+4300 usb RFF101.1

@@ -1,0 +1,15 @@
+# a first run: radio over USB, navigation on top
+# mode radio
+500 usb M1
+600 usb RM1
+700 usb RC3
+800 usb RFF101.4
+900 usb RRTest
+1000 dump radio
+# navigation
+2000 usb NE1
+2100 usb NTLeft
+2200 usb NA10
+2300 usb NB1.2
+2400 usb NM0
+2500 dump nav

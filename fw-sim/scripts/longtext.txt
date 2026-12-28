@@ -1,0 +1,9 @@
+# texts longer than the line of the cluster: navigation over eight characters, RDS over eight,
+# Cyrillic through the code table, and the replacement character of three bytes
+500 usb M1
+600 usb NE1
+700 usb NTLeftTurnAhead
+800 usb RR
+900 usb RRRadioNdashLong
+1000 usbraw 5252 D099 D0B2 D0B5 D182 20 EF BF BD 20 54 65 73 74 0D0D
+1100 dump long

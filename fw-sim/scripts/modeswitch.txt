@@ -1,0 +1,11 @@
+# modes switched faster than the bus takes the frames of the previous mode away: MP3, and radio a
+# millisecond later, with navigation on and a volume change behind them - at the very moment the
+# main job sends its three-second frame together with its one-second pair. This is the fullest the
+# CAN1 queue ever gets in the simulator
+200 usb M0
+250 usb NE1
+300 usb NA10
+2999 usb M2
+3000 usb M1
+3001 usb VM12
+3700 dump mp3_then_radio

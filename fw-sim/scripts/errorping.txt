@@ -1,0 +1,18 @@
+# errors that come while the previous debug message is still going out, and the longest texts of errors:
+# a message with an error must reach both outputs, UART2 and USB
+300 usb M1
+# the periodic ping leaves at 2000; this error is told right behind it
+2001 usb RFF200
+2600 dump after_error
+# the longest error text there is: 269 bytes in the ping
+3600 usb RFA5000
+# comes while that message is still going out on both outputs: each output gets it as soon as it is free
+3605 usb VM31
+4200 dump after_long_error
+# the periodic pings leave at 5621 and 7621; an error parsed in the turn before the next one is due
+# must leave together with it instead of vanishing behind it
+9620 usb RFF300
+9700 dump after_error_at_ping
+# a wrong number right after a periodic ping
+11624 usb VM31
+12200 dump after_volume
