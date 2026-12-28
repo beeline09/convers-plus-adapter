@@ -29,7 +29,7 @@
 # затем, с тем же -data и без -import: … -cleanBuild ConverPlusAdapter/Release
 ```
 
-Результат: Debug — 0 ошибок, text 54 160 + data 480, bss 17 384; Release — 0 ошибок, text 28 884 + data 472, bss 17 376.
+Результат: Debug — 0 ошибок, text 54 160 + data 480, bss 17 368; Release — 0 ошибок, text 28 872 + data 472, bss 17 360.
 Предупреждения и их происхождение:
 
 * `aux_worker.c`: неиспользуемые `arr01…arr04` — эксперименты автора с закомментированными `sendToCan1`; не трогать.

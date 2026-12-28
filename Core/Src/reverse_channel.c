@@ -17,11 +17,14 @@
 #include <string.h>
 
 //Действия водителя: приборка шлёт их по нажатию кнопок, и приложению они нужны все. 0x4CE - канал, которым приборка
-//говорит с модулем телефона (ISO-TP: первый кадр 1n, части 2n; ответ и подтверждение потока модуль шлёт на 0x4C6)
-static const uint32_t commandIds[] = { 0x1EE, 0x1EF, 0x1F0, 0x1F1, 0x1F2, 0x1F3, 0x4CE };
+//говорит с модулем телефона (ISO-TP: первый кадр 1n, части 2n; ответ и подтверждение потока модуль шлёт на 0x4C6).
+//0x1FC - запрос списка модуля USB: приборка шлёт по кадру на каждую запись списка, одинаковые кадры подряд с промежутком
+//около 0,4 с (список из десяти записей - пять кадров), и ответ на каждый ждёт пять секунд - кадр, пропущенный из-за
+//периода, оставил бы список недогруженным
+static const uint32_t commandIds[] = { 0x1EE, 0x1EF, 0x1F0, 0x1F1, 0x1F2, 0x1F3, 0x1FC, 0x4CE };
 //Состояние приборки: эти кадры она шлёт циклически, пока открыто меню. Не изменившийся кадр приложение
 //получает не чаще, чем раз в STATUS_REPEAT_MS, изменившийся - сразу
-static const uint32_t statusIds[] = { 0x1F8, 0x1F9, 0x1FA, 0x1FB, 0x1FC };
+static const uint32_t statusIds[] = { 0x1F8, 0x1F9, 0x1FA, 0x1FB };
 #define COMMAND_COUNT (sizeof(commandIds) / sizeof(commandIds[0]))
 #define STATUS_COUNT (sizeof(statusIds) / sizeof(statusIds[0]))
 #define FORWARDED_COUNT (COMMAND_COUNT + STATUS_COUNT)

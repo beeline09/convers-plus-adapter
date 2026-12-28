@@ -155,12 +155,14 @@ for name in scenarios:
         problems.append("lost %d USB bytes" % usbLost)
     if name == "clusterlist":
         # the reverse channel is a relay: every command of the cluster reaches the application on every
-        # output as often as it was sent; a status frame that did not change goes at most twice a second;
-        # a frame the cluster does not ask with is not carried at all
+        # output as often as it was sent - among them the request of the USB module's list, 0x1FC, whose identical
+        # frames follow each other within half a second; a status frame that did not change goes at most twice
+        # a second; a frame the cluster does not ask with is not carried at all
         entry = lambda ident, name: bytes([ident >> 8, ident & 0xFF]) + name + bytes(9)
         for event, times in ((b"CH 1F3 28 00 31 00 00 04 03 00", 2), (b"CH 1F3 80 00 60 00 80 44 02 01", 1),
                              (b"CH 1F0 02 00 00 06 00 00 00 00", 2),
-                             (b"CH 1FC 01 02 03 04 05 06 07 08", 1), (b"CH 1FC 01 02 03 04 05 06 07 09", 2)):
+                             (b"CH 1F9 01 02 03 04 05 06 07 08", 1), (b"CH 1F9 01 02 03 04 05 06 07 09", 2),
+                             (b"CH 1FC 00 00 00 00 00 00 00 01", 3)):
             # protocol v2: the events go to the port that spoke - USB here; the UARTs said nothing and get nothing
             for channel, factor in (("usb", 1), ("uart", 0)):
                 if text[channel].count(event) != factor * times:
