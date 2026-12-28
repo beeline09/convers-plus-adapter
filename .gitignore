@@ -2,4 +2,6 @@
 /Debug/
 /Release/
 /build/
+# scratch of the firmware simulator (run_sim.sh compiles here)
+/fw-sim/work/
 .DS_Store
