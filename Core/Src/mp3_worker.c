@@ -7,6 +7,7 @@
 
 #include "mp3_worker.h"
 #include "defs.h"
+#include "reverse_channel.h"
 
 //const uint8_t mp3StandartPacket1[] = { 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80 };
 const uint8_t mp3StandartPacket2[] = { 0x00, 0x00, 0x21, 0x0A, 0x00, 0x00, 0x00,
@@ -85,7 +86,7 @@ void mp3DoWork() {
 		//sendToCan2(0x131, 8, parkData);
 	}
 
-	if (compareArrays(mp3_last_album_name, mp3_album_name, MAX_CHAR_COUNT) == 0
+	if ((compareArrays(mp3_last_album_name, mp3_album_name, MAX_CHAR_COUNT) == 0
 			|| compareArrays(mp3_last_artist_name, mp3_artist_name,
 			MAX_CHAR_COUNT) == 0
 			|| compareArrays(mp3_last_file_name, mp3_file_name, MAX_CHAR_COUNT)
@@ -93,7 +94,10 @@ void mp3DoWork() {
 			MAX_CHAR_COUNT) == 0
 			|| compareArrays(mp3_last_track_name, mp3_track_name,
 			MAX_CHAR_COUNT) == 0
-			|| (HAL_GetTick() - mp3LastSendTagsPacket) >= 1000) {
+			|| (HAL_GetTick() - mp3LastSendTagsPacket) >= 1000)
+			//Пока приложение посылает на 0x4C1 своё сообщение (список треков), теги подождут:
+			//их первый кадр оборвал бы его
+			&& appBusyOn(0x4C1) == 0) {
 
 		sendTagsPacket();
 		mp3LastSendTagsPacket = HAL_GetTick();
@@ -123,7 +127,9 @@ void sendStandartPackets() {
 //	sendToCan1(0x080, 8, mp3StandartPacket1);
 	sendToCan1(0x1F1, 8, mp3StandartPacket2);
 	sendToCan1(0x4D0, 4, mp3StandartPacket3);
-	sendToCan1(0x2E4, 3, mp3StandartPacket4);
+	//2E4: байт 0 — от состояния навигации (naviSourceState), как в main.c, иначе пункт «Отм.проводн.» на приборке мигал
+	uint8_t packet4[3] = { naviSourceState(), mp3StandartPacket4[1], mp3StandartPacket4[2] };
+	sendToCan1(0x2E4, 3, packet4);
 	sendToCan1(0x2D5, 7, mp3StandartPacket5);
 	sendToCan1(0x2DA, 5, mp3StandartPacket6);
 	sendToCan1(0x1E6, 5, mp3StandartPacket7);
@@ -132,11 +138,11 @@ void sendStandartPackets() {
 
 void sendTagsPacket() {
 
-	sendOneTagPacket(0x4C1, 0x0B, &mp3_folder_name);
-	sendOneTagPacket(0x4C1, 0x27, &mp3_file_name);
-	sendOneTagPacket(0x4C1, 0x0C, &mp3_track_name);
-	sendOneTagPacket(0x4C1, 0x28, &mp3_artist_name);
-	sendOneTagPacket(0x4C1, 0x08, &mp3_album_name);
+	sendOneTagPacket(0x4C1, 0x0B, mp3_folder_name);
+	sendOneTagPacket(0x4C1, 0x27, mp3_file_name);
+	sendOneTagPacket(0x4C1, 0x0C, mp3_track_name);
+	sendOneTagPacket(0x4C1, 0x28, mp3_artist_name);
+	sendOneTagPacket(0x4C1, 0x08, mp3_album_name);
 
 
 	for (int i = 0; i < MAX_CHAR_COUNT; i++) {
@@ -148,7 +154,7 @@ void sendTagsPacket() {
 	}
 }
 
-void sendOneTagPacket(uint16_t packetId, char byte3, uint8_t data[]) {
+void sendOneTagPacket(uint16_t packetId, char byte3, char data[]) {
 	if (data[18] == 0x20) {
 		data[18] = 0;
 	}
@@ -166,14 +172,11 @@ void sendOneTagPacket(uint16_t packetId, char byte3, uint8_t data[]) {
 
 }
 
-int compareArrays(uint8_t a[], uint8_t b[], int n) {
-	int ii;
-	for (ii = 1; ii <= n; ii++) {
-		if (a[ii] != b[ii])
+//1 - одинаковы, 0 - отличаются
+int compareArrays(const char a[], const char b[], int n) {
+	for (int i = 0; i < n; i++) {
+		if (a[i] != b[i])
 			return 0;
-		// better:
-		// if(fabs(a[ii]-b[ii]) < 1e-10 * (fabs(a[ii]) + fabs(b[ii]))) {
-		// with the appropriate tolerance
 	}
 	return 1;
 }

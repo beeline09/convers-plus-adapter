@@ -30,7 +30,8 @@ extern enum RADIO_MODE{
 extern void radioDoWork();
 
 
-extern double radio_fm_freq;
+//Частота ФМ в сотнях килогерц: 101.4 МГц - это 10140
+extern uint32_t radio_fm_x100;
 extern int radio_mw_freq;
 extern int radio_channel;
 extern char radio_rds[RDS_LENGTH];
@@ -39,15 +40,20 @@ extern int radio_ta_enabled;
 
 //Navi
 extern int navi_enabled;
+//Расстояние в милях: команда NM принимает ещё режимы 2 и 3 - это 0 и 1 с британскими единицами (ярды и мили).
+//По умолчанию выключено: в протоколе приложения есть только режимы 0 и 1
+//#define NAVI_MILES_MODES
+extern uint8_t navi_miles;
 extern enum NAVI_MODE{
 	NAVI_MODE_DISTANCE_WITH_PROGRESS,
 	NAVI_MODE_ONLY_DISTANCE
 } navi_mode;
-extern double navi_distance_to_maneuver;
-extern double navi_full_distance;
+//Расстояния в целых: до манёвра - в сотнях метров (1.23 км - это 123), всё - в десятых долях километра
+extern uint32_t navi_distance_x100;
+extern uint32_t navi_full_distance_x10;
 extern uint8_t navi_progress;
 
-typedef struct navi_arrow{
+struct navi_arrow{
 	uint8_t byte1;
 	uint8_t byte2;
 };
@@ -76,7 +82,7 @@ extern char mp3_last_track_name[MAX_CHAR_COUNT];
 extern char mp3_last_album_name[MAX_CHAR_COUNT];
 extern char mp3_last_artist_name[MAX_CHAR_COUNT];
 extern void mp3DoWork();
-extern int compareArrays(uint8_t a[], uint8_t b[], int n);
+extern int compareArrays(const char a[], const char b[], int n);
 
 //Volumes
 extern void volumesDoWork();

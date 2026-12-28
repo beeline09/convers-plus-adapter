@@ -17,13 +17,18 @@
 #include "main.h"
 #include <math.h>
 
-uint16_t mp3_track_number;
-uint16_t mp3_track_count;
+extern uint16_t mp3_track_number;
+extern uint16_t mp3_track_count;
 
 
 
 void sendStandartPackets();
 void sendTracksCounterPacket();
 void sendTagsPacket();
-void sendOneTagPacket(uint16_t packetId, char byte3, uint8_t data[]);
+void sendOneTagPacket(uint16_t packetId, char byte3, char data[]);
 void mp3ClearTags();
+void mp3ClearFolderName();
+void mp3ClearFileName();
+void mp3ClearTrackName();
+void mp3ClearArtistName();
+void mp3ClearAlbumName();

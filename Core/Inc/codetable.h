@@ -2,7 +2,7 @@
 
 #define CODE_TABLE_SIZE 277
 
-typedef struct code{
+struct code{
 	uint16_t utf_8;
 	uint8_t mondeo_ascii;
 };

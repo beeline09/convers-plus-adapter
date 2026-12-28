@@ -1,6 +1,0 @@
-navi_worker.c:23:5:isNaviTextEmpty	16	static
-navi_worker.c:33:6:sendDistance	24	static
-navi_worker.c:54:6:sendArrows	16	static
-navi_worker.c:61:6:sendNaviOff	24	static
-navi_worker.c:70:6:naviDoWork	8	static
-navi_worker.c:89:6:clearNaviText	16	static

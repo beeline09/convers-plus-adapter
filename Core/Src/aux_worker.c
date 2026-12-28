@@ -131,7 +131,9 @@ void auxDoWork() {
 		 sendToCan1(0x480, 7, arr21);
 		 sendToCan1(0x481, 7, arr22);
 
+		 //Байт 0 кадра 2E4 — от состояния навигации (naviSourceState), как в main.c и mp3_worker.c
 		 uint8_t mp3StandartPacket4[] = { 0x80, 0x22, 0xA5 };
+		 mp3StandartPacket4[0] = naviSourceState();
 		 sendToCan1(0x2E4, 3, mp3StandartPacket4);
 		 //		p1++;
 		 //		p2++;

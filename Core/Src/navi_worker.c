@@ -7,18 +7,34 @@
 
 #include "navi_worker.h"
 #include "defs.h"
+#include "reverse_channel.h"
 #include <stdint.h>
 
 enum NAVI_MODE navi_mode = NAVI_MODE_DISTANCE_WITH_PROGRESS;
-double navi_distance_to_maneuver = 0;
-double navi_full_distance = 0;
+//Расстояние в милях: старший бит режима NM (режимы 2 и 3), только при NAVI_MILES_MODES
+uint8_t navi_miles = 0;
+//Расстояние до манёвра в сотнях метров, всё расстояние в десятых долях километра
+uint32_t navi_distance_x100 = 0;
+uint32_t navi_full_distance_x10 = 0;
 uint8_t navi_progress = 0;
 int navi_enabled = 0;
 char navi_text[RDS_LENGTH] = { 0, };
 
+//Когда приборка получила последний блок навигации
 uint32_t lastNaviSendDistance = 0;
 uint32_t lastNaviSendOff = 0;
 uint32_t lastNaviSendArrows = 0;
+
+//Блок навигации целиком: два кадра ISO-TP по восемь байт
+#define NAVI_BLOCK_FRAMES 2
+#define NAVI_BLOCK_SIZE (NAVI_BLOCK_FRAMES * 8)
+
+//Приборка забывает блок навигации примерно через 1,2 с: сбрасывает флаги "навигация идёт" (полоса "Навиг."
+//пропадает), пока не придёт следующий. Как в исходной прошивке (кадр дистанции каждые 500 мс), блок уходит
+//постоянно с этим периодом - изменился он или нет
+#define NAVI_INTERVAL_MS 500
+//Блок "навигация выключена" уходит один раз на каждое выключение, а не в каждом проходе цикла
+static uint8_t naviOffSent = 0;
 
 int isNaviTextEmpty() {
 	for (int i = 0; i < RDS_LENGTH; i++) {
@@ -30,16 +46,25 @@ int isNaviTextEmpty() {
 	return 1;
 }
 
-void sendDistance() {
+uint8_t naviSourceState(void) {
+	return navi_enabled ? 0x80 : 0xC0;
+}
+
+/**
+ * Собирает блок навигации - оба кадра ISO-TP: расстояние, прогресс и стрелку. В старшем бите режима -
+ * мили (NAVI_MILES_MODES), приборка тогда считает дистанцию в ярдах и милях
+ */
+static void buildNaviBlock(uint8_t block[]) {
 	uint16_t dis = 0;
 	uint8_t mod = 0x00;
 	if (navi_mode == NAVI_MODE_DISTANCE_WITH_PROGRESS) {
-		dis = (uint16_t) (navi_distance_to_maneuver * 100);
+		dis = (uint16_t) navi_distance_x100;
 		mod = 0x00;
 	} else if (navi_mode == NAVI_MODE_ONLY_DISTANCE) {
-		dis = (uint16_t) (navi_full_distance);
+		dis = (uint16_t) navi_full_distance_x10;
 		mod = 0x01;
 	}
+	mod |= navi_miles != 0 ? 0x02 : 0x00;
 
 	uint8_t bt1 = BYTE_0(dis);
 	uint8_t bt2 = BYTE_1(dis);
@@ -48,9 +73,26 @@ void sendDistance() {
 
 	//"4C0 8 10 08 22 ${mode} ${dist} ${prStr} 01\r"
 	uint8_t distArr[8] = { 0x10, 0x08, 0x22, mod, bt1, bt2, prog, 0x01 };
-	sendToCan1(0x4C0, 8, distArr);
+	//"t4C0821${arrowCode.toUpperCase(Locale.US)}0C 00 00 00 00 00\r"
+	uint8_t arrowsArr[8] = { 0x21, navi_current_arrow.byte1,
+			navi_current_arrow.byte2, 0x0C, 0x00, 0x00, 0x00, 0x00 };
+	for (int i = 0; i < 8; i++) {
+		block[i] = distArr[i];
+		block[8 + i] = arrowsArr[i];
+	}
 }
 
+//Первый кадр блока - расстояние. Второй (sendArrows) должен идти за ним: только вместе они образуют
+//сообщение ISO-TP, которое приборка разберёт
+void sendDistance() {
+	uint8_t block[NAVI_BLOCK_SIZE];
+	buildNaviBlock(block);
+	sendToCan1(0x4C0, 8, block);
+}
+
+//Второй кадр блока - стрелка. Сам по себе, без первого кадра перед ним, приборкой игнорируется:
+//её приёмник ISO-TP ждёт его только после первого кадра, а второй лишний - тоже отбрасывает.
+//Стрелка уходит в составе блока - см. naviDoWork()
 void sendArrows() {
 //"t4C0821${arrowCode.toUpperCase(Locale.US)}0C 00 00 00 00 00\r"
 	uint8_t arrowsArr[8] = { 0x21, navi_current_arrow.byte1,
@@ -59,30 +101,32 @@ void sendArrows() {
 }
 
 void sendNaviOff() {
-	//sendMessage("t4C081000000000000000\r")
-	//sendMessage("t4C082100000000000000\r")
-	uint8_t nArr1[8] = {0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
-	uint8_t nArr2[8] = {0x21, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+	//Раньше здесь шлись "4C0 8 10 00 00 00 00 00 00 00 00" и "4C0 8 21 00 00 00 00 00 00 00 00":
+	//у сообщения нулевой длины и типа 0 в приборке обработчика нет, они ничего не делали.
+	//Блок с парой (код 01, набор 00) приборку сбрасывает: набор 0 - это конец навигации,
+	//полоса "Навиг." и стрелка пропадают (пункт "Навигация" в меню от него не зависит)
+	uint8_t nArr1[8] = { 0x10, 0x08, 0x22, 0x01, 0x00, 0x00, 0x00, 0x01 };
+	uint8_t nArr2[8] = { 0x21, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
 	sendToCan1(0x4C0, 8, nArr1);
 	sendToCan1(0x4C0, 8, nArr2);
+	lastNaviSendOff = HAL_GetTick();
 }
 
 void naviDoWork() {
 	if (navi_enabled == 1) {
-		if (absolute(HAL_GetTick() - lastNaviSendDistance) >= 500) {
-			sendDistance();
+		naviOffSent = 0;
+		uint8_t block[NAVI_BLOCK_SIZE];
+		buildNaviBlock(block);
+		//Пока приложение посылает на 0x4C0 своё сообщение, блок не шлётся: он оборвал бы приём
+		if (absolute(HAL_GetTick() - lastNaviSendDistance) >= NAVI_INTERVAL_MS
+				&& appBusyOn(0x4C0) == 0) {
+			sendToCan1(0x4C0, 8, block);
+			sendToCan1(0x4C0, 8, block + 8);
 			lastNaviSendDistance = HAL_GetTick();
 		}
-		if (absolute(HAL_GetTick() - lastNaviSendArrows) >= 200) {
-			sendArrows();
-			lastNaviSendArrows = HAL_GetTick();
-		}
-
-	} else {
-		if (absolute(HAL_GetTick() - lastNaviSendOff) >= 1000) {
-			sendNaviOff();
-			lastNaviSendOff = HAL_GetTick();
-		}
+	} else if (naviOffSent == 0 && appBusyOn(0x4C0) == 0) {
+		sendNaviOff();
+		naviOffSent = 1;
 	}
 }
 

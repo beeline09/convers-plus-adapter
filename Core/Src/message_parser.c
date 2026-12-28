@@ -1,15 +1,65 @@
 /*
  * message_parser.c
  *
+ *  Команды встроенных режимов адаптера: радио, MP3, навигация, громкости. Протокол v2, команда MODE_CMD:
+ *  первый байт данных - команда (LINK_MC_*), за ним аргументы - числа младшим байтом вперёд и тексты в UTF-8.
+ *  Тексты кодируются в символы приборки здесь.
+ *
  *  Created on: 20 июн. 2020 г.
  *      Author: adiga
  */
 
 #include "message_parser.h"
 
-void answerError(uint8_t message[]) {
-	sprintf(errorMessage, "%s", message);
-	errorExist = 1;
+/**
+ * Кодирует текст приложения (UTF-8) в символы приборки. Возвращает число символов, они - в result,
+ * а дальше в result нули. Неизвестные символы становятся решёткой
+ */
+static int encodeText(const uint8_t data[], uint8_t length, uint8_t result[]) {
+	uint32_t tmp[USART_BUFF_SIZE];
+
+	if (length > USART_BUFF_SIZE) {
+		length = USART_BUFF_SIZE;
+	}
+	for (int i = 0; i < length; i++) {
+		tmp[i] = 0;
+		result[i] = 0;
+	}
+	int counter = length;
+	int count = 0;
+	while (counter != 0 && count < length) {
+		int pos = length - counter;
+		if (data[pos] <= 127) {
+			tmp[count] = data[pos];
+		} else if (pos + 1 < length) {
+			uint8_t byte1 = data[pos];
+			uint8_t byte2 = data[pos + 1];
+
+			uint16_t bt = (byte2 | (uint16_t) (byte1) << 8);
+
+			tmp[count] = bt;
+			counter--;
+		} else {
+			tmp[count] = data[pos];
+		}
+
+		count++;
+		counter--;
+	}
+
+	for (int i = 0; i < length; i++) {
+		if (tmp[i] <= 127) {
+			result[i] = tmp[i];
+		} else {
+			result[i] = 0x23;
+		}
+		for (int k = 0; k < CODE_TABLE_SIZE; k++) {
+			if (tmp[i] > 127 && tmp[i] == code_table[k].utf_8) {
+				result[i] = code_table[k].mondeo_ascii;
+			}
+		}
+	}
+	return count;
 }
 
 /**
@@ -22,62 +72,13 @@ void answerError(uint8_t message[]) {
  * @param dataType == 6 - NAVI_TEXT
  */
 
-void convertFromUtf8(uint8_t data[], uint8_t length, int dataType) {
-	uint32_t tmp[length];
-	uint8_t result[length];
-
-	for (int i = 0; i < length; i++) {
-		tmp[i] = 0;
-		result[i] = 0;
-	}
-	int counter = length;
-	int temp_rds_counter = 0;
-	while (counter != 0 && temp_rds_counter < length) {
-		int pos = length - counter;
-		if (data[pos] <= 127) {
-			tmp[temp_rds_counter] = data[pos];
-		} else if (pos + 1 < length) {
-			uint8_t byte1 = data[pos];
-			uint8_t byte2 = data[pos + 1];
-
-			uint16_t bt = (byte2 | (uint16_t) (byte1) << 8);
-
-			tmp[temp_rds_counter] = bt;
-			counter--;
-		} else {
-			tmp[temp_rds_counter] = data[pos];
-		}
-
-		temp_rds_counter++;
-		counter--;
-	}
-
-//	if (tmp[0] == 84 && tmp[1]==75) {
-//		sendToUart1("s", 1);
-//	}
-
-	for (int i = 0; i < length; i++) {
-		if (tmp[i] <= 127) {
-			result[i] = tmp[i];
-		} else {
-			result[i] = 0x23;
-		}
-		for (int k = 0; k < CODE_TABLE_SIZE; k++) {
-			if (tmp[i] == 0xD099) {
-				sendToUart1("s", 1);
-			}
-			if (tmp[i] > 127 && tmp[i] == code_table[k].utf_8) {
-				if (tmp[i] == 57984) {
-					sendToUart1("p", 1);
-				}
-				result[i] = code_table[k].mondeo_ascii;
-			}
-		}
-	}
+static void convertFromUtf8(const uint8_t data[], uint8_t length, int dataType) {
+	uint8_t result[USART_BUFF_SIZE];
+	int count = encodeText(data, length, result);
 
 	if (dataType == 0) {
 		clearRds();
-		for (int i = 0; i < temp_rds_counter & i < RDS_LENGTH; i++) {
+		for (int i = 0; i < count && i < RDS_LENGTH; i++) {
 			if (result[i] != 0) {
 				radio_rds[i] = result[i];
 			}
@@ -86,42 +87,43 @@ void convertFromUtf8(uint8_t data[], uint8_t length, int dataType) {
 		for (int i = 0; i < MAX_CHAR_COUNT; i++) {
 			mp3_folder_name[i] = 0;
 		}
-		for (int i = 0; i < temp_rds_counter & i < MAX_CHAR_COUNT; i++) {
+		for (int i = 0; i < count && i < MAX_CHAR_COUNT; i++) {
 			if (result[i] != 0) {
 				mp3_folder_name[i] = result[i];
 			}
 		}
 	} else if (dataType == 2) {
 		mp3ClearFileName();
-		for (int i = 0; i < temp_rds_counter & i < MAX_CHAR_COUNT; i++) {
+		for (int i = 0; i < count && i < MAX_CHAR_COUNT; i++) {
 			if (result[i] != 0) {
 				mp3_file_name[i] = result[i];
 			}
 		}
 	} else if (dataType == 3) {
 		mp3ClearArtistName();
-		for (int i = 0; i < temp_rds_counter & i < MAX_CHAR_COUNT; i++) {
+		for (int i = 0; i < count && i < MAX_CHAR_COUNT; i++) {
 			if (result[i] != 0) {
 				mp3_artist_name[i] = result[i];
 			}
 		}
 	} else if (dataType == 4) {
 		mp3ClearAlbumName();
-		for (int i = 0; i < temp_rds_counter & i < MAX_CHAR_COUNT; i++) {
+		for (int i = 0; i < count && i < MAX_CHAR_COUNT; i++) {
 			if (result[i] != 0) {
 				mp3_album_name[i] = result[i];
 			}
 		}
 	} else if (dataType == 5) {
 		mp3ClearTrackName();
-		for (int i = 0; i < temp_rds_counter & i < MAX_CHAR_COUNT; i++) {
+		for (int i = 0; i < count && i < MAX_CHAR_COUNT; i++) {
 			if (result[i] != 0) {
 				mp3_track_name[i] = result[i];
 			}
 		}
 	} else if (dataType == 6) {
+		//Строка навигации такой же короткая, как RDS: лишнее не влезает
 		clearNaviText();
-		for (int i = 0; i < temp_rds_counter & i < MAX_CHAR_COUNT; i++) {
+		for (int i = 0; i < count && i < RDS_LENGTH; i++) {
 			if (result[i] != 0) {
 				navi_text[i] = result[i];
 			}
@@ -129,504 +131,201 @@ void convertFromUtf8(uint8_t data[], uint8_t length, int dataType) {
 	}
 }
 
-void parseCommand(uint8_t data[], int length) {
-	//Если приняли что-то похожее на команду
-	if (length >= 2) {
-		//Перебираем первый символ для определения типа команда
-		if (data[0] == 'M') {
-			//Значит приняли команду режима
-			if (data[1] == '0') {
-				mode = MODE_OFF;
-			} else if (data[1] == '1') {
-				mode = MODE_RADIO;
-			} else if (data[1] == '2') {
-				mode = MODE_MP3;
-			} else if (data[1] == '3') {
-				mode = MODE_BLUETOOTH;
-			} else if (data[1] == '4') {
-				mode = MODE_AUX;
-			} else {
-				answerError("Error parsing mode!");
-			}
-		} else if (data[0] == 'R') {
-			//Приняли комману для режима Радио
-			if (data[1] == 'F') {
-				//Команда на установку частоты
-				if (length >= 4 && data[2] == 'F') {
-					//Для ФМ диапазона
-					int l = length - 3;
-					char freq[l];
-					for (int i = 0; i < l; i++) {
-						freq[i] = data[i + 3];
-					}
-//					float ftemp = atof(freq);
-					double temp = strtod(freq, NULL);
-					if (temp >= 76.0 && temp <= 108.0) {
-						radio_fm_freq = temp;
-					} else {
-						answerError(
-								"Invalid FM frequency format OR frequency out of range 76.0...108.0!");
-					}
-				} else if (length >= 4 && data[2] == 'A') {
-					//Для всех остальных АМ режимов(MW,LW)
-					int l = length - 3;
-					char freq[l];
-					for (int i = 0; i < l; i++) {
-						freq[i] = data[i + 3];
-					}
-					int temp = atoi(freq);
-//					double temp = strtod(freq, NULL);
-					if (temp >= 153 && temp <= 1620) {
-						radio_mw_freq = temp;
-					} else {
-						answerError(
-								"Invalid MW/LW frequency format OR frequency out of range 153...1620!");
-					}
-				} else {
-					answerError("Error parsing radio command!");
-				}
-			} else if (data[1] == 'C') {
-				//Получили номер канала сохраненной радиостанции
-				if (length >= 3) {
-					int l = length - 2;
-					char freq[l];
-					for (int i = 0; i < l; i++) {
-						freq[i] = data[i + 2];
-					}
-					uint8_t temp = (uint8_t) strtod(freq, NULL);
-					//					double temp = strtod(freq, NULL);
-					if (temp > -1) {
-						radio_channel = temp;
-					} else {
-						answerError("Error parsing radio channel!");
-					}
-				} else {
-					answerError("Empty radio channel not allowed!");
-				}
-			} else if (data[1] == 'T') {
-				//Режим ТА
-				if (length >= 3) {
-					int l = length - 2;
-					char freq[l];
-					for (int i = 0; i < l; i++) {
-						freq[i] = data[i + 2];
-					}
-					uint8_t temp = (uint8_t) strtod(freq, NULL);
-					if (temp > -1 && temp < 2) {
-						radio_ta_enabled = temp;
-					} else {
-						answerError("TA must be 0 OR 1!");
-					}
-				} else {
-					answerError("Empty TA parameter not allowed!");
-				}
-			} else if (data[1] == 'R' && length >= 2) {
-				int l = length - 2;
-				if (l <= USART_BUFF_SIZE - 2) {
-					int size = l;
-					int g = 0;
+/**
+ * Аргумент-число: length байтов, младший первым; границу сверху проверяет вызывающий
+ */
+static uint32_t readUint(const uint8_t *data, uint16_t length) {
+	uint32_t value = 0;
+	for (uint16_t i = 0; i < length && i < 4; i++) {
+		value |= (uint32_t) data[i] << (8 * i);
+	}
+	return value;
+}
 
-					for (int i = 0; i < l; i++)
-						if (data[i + 2] == 239 && (i + 3) < l
-								&& data[i + 3] == 189 && data[i + 4] == 137) {
-							size -= 1;
-							g = i;
-							break;
-						}
+//Короткая строка - RDS или навигация: не больше стольких байтов UTF-8
+#define TEXT_MAX 62
 
-					uint8_t rds[size];
-					for (int i = 0; i < size; i++) {
-						rds[i] = 0;
-					}
-					for (int i = 0; i < l; i++) {
-						if (data[i + 2] == 239 && (i + 3) < l
-								&& data[i + 3] == 189 && data[i + 4] == 137) {
-							if (g > 0) {
-								rds[g] = 0x15;
-								i += 2;
-							}
-						} else {
-							if (g > 0 && i - g >= 0) {
-								rds[i - g] = data[i + 2];
-							} else {
-								rds[i] = data[i + 2];
-							}
-						}
-					}
-
-					convertFromUtf8(rds, sizeof(rds), 0);
-
-				} else {
-					answerError(
-							"RDS must be max 8 symbols in ASCII OR max 16 symbols in Unicode!");
-				}
-			} else if (data[1] == 'M') {
-				//Режим радио
-				if (length >= 3) {
-					int l = length - 2;
-					char freq[l];
-					for (int i = 0; i < l; i++) {
-						freq[i] = data[i + 2];
-					}
-					uint8_t temp = (uint8_t) strtod(freq, NULL);
-					if (temp > -1 && temp < 6) {
-						switch (temp) {
-						case 0:
-							radioMode = FM1;
-							break;
-						case 1:
-							radioMode = FM2;
-							break;
-						case 2:
-							radioMode = FM3;
-							break;
-						case 3:
-							radioMode = FM_AST;
-							break;
-						case 4:
-							radioMode = MW;
-							break;
-						case 5:
-							radioMode = LW;
-							break;
-						}
-					} else {
-						answerError("Radio mode must be 0 OR 1!");
-					}
-				} else {
-					answerError("Empty TA parameter not allowed!");
-				}
-			}
-		} else if (data[0] == 'C') {
-			//Если это команда свзанная с CD-МР3
-			if (data[1] == 'N' && length >= 3) {
-				//Номер трека
-				int l = length - 2;
-				char track_number[l];
-				for (int i = 0; i < l; i++) {
-					track_number[i] = data[i + 2];
-				}
-				float temp = atof(track_number);
-//				double temp = strtod(track_number, NULL);
-				if (temp >= 0 && temp <= 65535) {
-					mp3_track_number = (uint16_t) temp;
-				} else {
-					answerError("Track number must be between 0...65535");
-				}
-
-			} else if (data[1] == 'C' && length >= 3) {
-				//Общее кол-во треков
-				int l = length - 2;
-				char track_number[l];
-				for (int i = 0; i < l; i++) {
-					track_number[i] = data[i + 2];
-				}
-				float temp = atof(track_number);
-//				double temp = strtod(track_number, NULL);
-				if (temp >= 0 && temp <= 65535) {
-					mp3_track_count = (uint16_t) temp;
-				} else {
-					answerError("Track count must be between 0...65535");
-				}
-			} else if (data[1] == 'T' && length >= 3) {
-				//Информация из тегов
-				if (data[2] == 'P') {
-					//Название папки
-					int l = length - 3;
-
-					if (l <= USART_BUFF_SIZE - 3) {
-						//					int counter = 0;
-						uint8_t tmp_data[l];
-						for (int i = 0; i < l; i++) {
-							tmp_data[i] = data[i + 3];
-							//						counter++;
-						}
-
-						convertFromUtf8(tmp_data, sizeof(tmp_data), 1);
-
-						//					if (counter > 0 && counter < RDS_LENGTH) {
-						//						for (int i = RDS_LENGTH - 1; i >= counter; i--) {
-						//							radio_rds[i] = 0;
-						//						}
-						//					}
-					} else {
-						answerError("MP3 folder name length must be 0...14!");
-					}
-				} else if (data[2] == 'F') {
-					//Название файла
-					int l = length - 3;
-
-					if (l <= USART_BUFF_SIZE - 3) {
-						//					int counter = 0;
-						uint8_t tmp_data[l];
-						for (int i = 0; i < l; i++) {
-							tmp_data[i] = data[i + 3];
-							//						counter++;
-						}
-
-						convertFromUtf8(tmp_data, sizeof(tmp_data), 2);
-
-						//					if (counter > 0 && counter < RDS_LENGTH) {
-						//						for (int i = RDS_LENGTH - 1; i >= counter; i--) {
-						//							radio_rds[i] = 0;
-						//						}
-						//					}
-					} else {
-						answerError("MP3 file name length must be 0...14!");
-					}
-				} else if (data[2] == 'T') {
-					//Название трека из тегов
-					int l = length - 3;
-
-					if (l <= USART_BUFF_SIZE - 3) {
-						//					int counter = 0;
-						uint8_t tmp_data[l];
-						for (int i = 0; i < l; i++) {
-							tmp_data[i] = data[i + 3];
-							//						counter++;
-						}
-
-						convertFromUtf8(tmp_data, sizeof(tmp_data), 5);
-
-						//					if (counter > 0 && counter < RDS_LENGTH) {
-						//						for (int i = RDS_LENGTH - 1; i >= counter; i--) {
-						//							radio_rds[i] = 0;
-						//						}
-						//					}
-					} else {
-						answerError("MP3 track name length must be 0...14!");
-					}
-				} else if (data[2] == 'A') {
-					//Название артиста из тегов
-					int l = length - 3;
-
-					if (l <= USART_BUFF_SIZE - 3) {
-						//					int counter = 0;
-						uint8_t tmp_data[l];
-						for (int i = 0; i < l; i++) {
-							tmp_data[i] = data[i + 3];
-							//						counter++;
-						}
-
-						convertFromUtf8(tmp_data, sizeof(tmp_data), 3);
-
-						//					if (counter > 0 && counter < RDS_LENGTH) {
-						//						for (int i = RDS_LENGTH - 1; i >= counter; i--) {
-						//							radio_rds[i] = 0;
-						//						}
-						//					}
-					} else {
-						answerError("MP3 artist name length must be 0...14!");
-					}
-				} else if (data[2] == 'B') {
-					//Название альбома из тегов
-					int l = length - 3;
-
-					if (l <= USART_BUFF_SIZE - 3) {
-						//					int counter = 0;
-						uint8_t tmp_data[l];
-						for (int i = 0; i < l; i++) {
-							tmp_data[i] = data[i + 3];
-							//						counter++;
-						}
-
-						convertFromUtf8(tmp_data, sizeof(tmp_data), 4);
-
-						//					if (counter > 0 && counter < RDS_LENGTH) {
-						//						for (int i = RDS_LENGTH - 1; i >= counter; i--) {
-						//							radio_rds[i] = 0;
-						//						}
-						//					}
-					} else {
-						answerError("MP3 album name length must be 0...14!");
-					}
-				} else if (data[2] == 'C') {
-					mp3ClearTags();
-				} else {
-					answerError("Error parsing MP3 TAG nformation!");
-				}
-			}
-		} else if (data[0] == 'V') {
-			//Уровни громкости
-			if (data[1] == 'M' && length > 2) {
-				//Main
-				int l = length - 2;
-				char volume[l];
-				for (int i = 0; i < l; i++) {
-					volume[i] = data[i + 2];
-				}
-				uint8_t temp = (uint8_t) atoi(volume);
-				if (temp >= 0 && temp <= 30) {
-					main_volume = temp;
-				} else {
-					answerError("Volume must be between 0...30");
-				}
-			} else if (data[1] == 'N' && length > 2) {
-				//Navi
-				int l = length - 2;
-				char volume[l];
-				for (int i = 0; i < l; i++) {
-					volume[i] = data[i + 2];
-				}
-				uint8_t temp = (uint8_t) atoi(volume);
-				if (temp >= 0 && temp <= 30) {
-					navi_volume = temp;
-				} else {
-					answerError("Volume must be between 0...30");
-				}
-			} else if (data[1] == 'P' && length > 2) {
-				//Phone
-				int l = length - 2;
-				char volume[l];
-				for (int i = 0; i < l; i++) {
-					volume[i] = data[i + 2];
-				}
-				uint8_t temp = (uint8_t) atoi(volume);
-				if (temp >= 0 && temp <= 30) {
-					phone_volume = temp;
-				} else {
-					answerError("Volume must be between 0...30");
-				}
-			} else if (data[1] == 'V' && length > 2) {
-				//Voice
-				int l = length - 2;
-				char volume[l];
-				for (int i = 0; i < l; i++) {
-					volume[i] = data[i + 2];
-				}
-				uint8_t temp = (uint8_t) atoi(volume);
-				if (temp >= 0 && temp <= 30) {
-					voice_volume = temp;
-				} else {
-					answerError("Volume must be between 0...30");
-				}
-			} else if (data[1] == 'T' && length > 2) {
-				//TA
-				int l = length - 2;
-				char volume[l];
-				for (int i = 0; i < l; i++) {
-					volume[i] = data[i + 2];
-				}
-				uint8_t temp = (uint8_t) atoi(volume);
-				if (temp >= 0 && temp <= 30) {
-					ta_volume = temp;
-				} else {
-					answerError("Volume must be between 0...30");
-				}
-			} else {
-				answerError("Error parsing VOLUME info!");
-			}
-		} else if (data[0] == 'N') {
-			if (data[1] == 'E') {
-				if (length > 2) {
-					int l = length - 2;
-					char enabled[l];
-					for (int i = 0; i < l; i++) {
-						enabled[i] = data[i + 2];
-					}
-					uint8_t temp = (uint8_t) atoi(enabled);
-					if (temp == 0 || temp == 1) {
-						navi_enabled = temp;
-					} else {
-						answerError("Navi enable must be 0 OR 1!");
-					}
-				} else {
-					answerError("Navi enable command empty!");
-				}
-			} else if (data[1] == 'M') {
-				if (length > 2) {
-					int l = length - 2;
-					char enabled[l];
-					for (int i = 0; i < l; i++) {
-						enabled[i] = data[i + 2];
-					}
-					uint8_t temp = (uint8_t) atoi(enabled);
-					if (temp == 0) {
-						navi_mode = NAVI_MODE_DISTANCE_WITH_PROGRESS;
-					} else if (temp == 1) {
-						navi_mode = NAVI_MODE_ONLY_DISTANCE;
-					} else {
-						answerError("Navi distance mode must be 0 OR 1!");
-					}
-				} else {
-					answerError("Navi mode command empty!");
-				}
-			} else if (data[1] == 'D') {
-				int l = length - 2;
-				char dis_arr[l];
-				for (int i = 0; i < l; i++) {
-					dis_arr[i] = data[i + 2];
-				}
-				double temp = strtod(dis_arr, NULL);
-				if (temp >= 0 && temp <= 6553.5) {
-					navi_full_distance = temp * 10.0;
-				} else {
-					answerError("Navi full distance must be 0...65535");
-				}
-			} else if (data[1] == 'B') {
-				int l = length - 2;
-				char dist[l];
-				for (int i = 0; i < l; i++) {
-					dist[i] = data[i + 2];
-				}
-				//					float ftemp = atof(dist);
-				double temp = strtod(dist, NULL);
-				if (temp >= 0.0 && temp <= 655.35) {
-					navi_distance_to_maneuver = temp;
-				} else {
-					answerError(
-							"Navi distance to maneuver must be 0...655.35!");
-				}
-			} else if (data[1] == 'P') {
-				if (length > 2) {
-					int l = length - 2;
-					char progress_arr[l];
-					for (int i = 0; i < l; i++) {
-						progress_arr[i] = data[i + 2];
-					}
-					uint8_t temp = (uint8_t) atoi(progress_arr);
-					if (temp >= 0 && temp <= 100) {
-						navi_progress = temp;
-					} else {
-						answerError("Navi progress mode must be 0...100!");
-					}
-				} else {
-					answerError("Navi mode command empty!");
-				}
-			} else if (data[1] == 'A') {
-				if (length > 2) {
-					int l = length - 2;
-					char enabled[l];
-					for (int i = 0; i < l; i++) {
-						enabled[i] = data[i + 2];
-					}
-					uint8_t temp = (uint8_t) atoi(enabled);
-					if (temp >= 0 && temp < 57) {
-//						navi_mode = NAVI_MODE_DISTANCE_WITH_PROGRESS;
-						navi_current_arrow = navi_arrows[temp];
-					} else {
-						answerError("Navi arrow code must be 0...57!");
-					}
-				}
-			} else if (data[1] == 'T') {
-				int l = length - 2;
-				if (l <= USART_BUFF_SIZE - 2) {
-					uint8_t rds[l];
-					for (int i = 0; i < l; i++) {
-						rds[i] = data[i + 2];
-					}
-
-					convertFromUtf8(rds, sizeof(rds), 6);
-
-				} else {
-					answerError(
-							"Navi text must be max 8 symbols in ASCII OR max 16 symbols in Unicode!");
-				}
-			} else {
-				answerError("Error parse navi command!");
-			}
+//Текст RDS: символ U+FF89 (ｉ) занимает в UTF-8 три байта, а на приборке это один знак 0x15
+static void setRds(const uint8_t data[], uint16_t length) {
+	if (length == 0) {
+		clearRds();
+		return;
+	}
+	uint8_t rds[TEXT_MAX];
+	uint16_t size = 0;
+	for (uint16_t i = 0; i < length && size < TEXT_MAX; i++) {
+		if (i + 2 < length && data[i] == 239 && data[i + 1] == 189 && data[i + 2] == 137) {
+			rds[size++] = 0x15;
+			i += 2;
 		} else {
-			answerError("UNKNOWN COMMAND!");
+			rds[size++] = data[i];
 		}
+	}
+	convertFromUtf8(rds, (uint8_t) size, 0);
+}
+
+int modeCommand(const uint8_t *data, uint16_t length) {
+	if (length == 0) {
+		return 1;
+	}
+	uint8_t command = data[0];
+	const uint8_t *arg = data + 1;
+	uint16_t n = (uint16_t) (length - 1);
+	uint32_t value = readUint(arg, n);
+	switch (command) {
+	case LINK_MC_RADIO_BAND:
+		if (n != 1 || value > 5) {
+			return 1;
+		}
+		switch (value) {
+		case 0: radioMode = FM1; break;
+		case 1: radioMode = FM2; break;
+		case 2: radioMode = FM3; break;
+		case 3: radioMode = FM_AST; break;
+		case 4: radioMode = MW; break;
+		default: radioMode = LW; break;
+		}
+		return 0;
+	case LINK_MC_RADIO_TA:
+		if (n != 1 || value > 1) {
+			return 1;
+		}
+		radio_ta_enabled = (int) value;
+		return 0;
+	case LINK_MC_RADIO_STATION:
+		if (n != 2) {
+			return 1;
+		}
+		radio_channel = (int) value;
+		return 0;
+	case LINK_MC_RADIO_FM:
+		if (n != 2 || value < 7600 || value > 10800) {
+			return 1;
+		}
+		radio_fm_x100 = value;
+		return 0;
+	case LINK_MC_RADIO_AM:
+		if (n != 2 || value < 153 || value > 1620) {
+			return 1;
+		}
+		radio_mw_freq = (int) value;
+		return 0;
+	case LINK_MC_RADIO_RDS:
+		if (n > TEXT_MAX) {
+			return 1;
+		}
+		setRds(arg, n);
+		return 0;
+	case LINK_MC_MP3_TRACK:
+		if (n != 2) {
+			return 1;
+		}
+		mp3_track_number = (uint16_t) value;
+		return 0;
+	case LINK_MC_MP3_TRACKS:
+		if (n != 2) {
+			return 1;
+		}
+		mp3_track_count = (uint16_t) value;
+		return 0;
+	case LINK_MC_MP3_TEXT:
+		//Вид текста: 0 папка, 1 файл, 2 трек, 3 исполнитель, 4 альбом; самого текста - до 61 байта
+		if (n < 1 || arg[0] > 4 || n - 1 > USART_BUFF_SIZE - 3) {
+			return 1;
+		}
+		//Вид текста в команде: 0 папка, 1 файл, 2 трек, 3 исполнитель, 4 альбом; внутри - папка, файл, исполнитель, альбом, трек
+		static const uint8_t kinds[5] = { 1, 2, 5, 3, 4 };
+		convertFromUtf8(arg + 1, (uint8_t) (n - 1), kinds[arg[0]]);
+		return 0;
+	case LINK_MC_MP3_TAGS_CLEAR:
+		if (n != 0) {
+			return 1;
+		}
+		mp3ClearTags();
+		return 0;
+	case LINK_MC_NAV_ENABLED:
+		if (n != 1 || value > 1) {
+			return 1;
+		}
+		navi_enabled = (int) value;
+		return 0;
+	case LINK_MC_NAV_MODE:
+		//При NAVI_MILES_MODES режимы 2 и 3 - это 0 и 1 с милями: старший бит уходит в блок навигации
+		if (n != 1) {
+			return 1;
+		}
+		{
+			int32_t mode = (int32_t) value;
+			uint8_t miles = 0;
+#ifdef NAVI_MILES_MODES
+			if (mode == 2 || mode == 3) {
+				miles = 1;
+				mode -= 2;
+			}
+#endif
+			if (mode == 0) {
+				navi_mode = NAVI_MODE_DISTANCE_WITH_PROGRESS;
+				navi_miles = miles;
+			} else if (mode == 1) {
+				navi_mode = NAVI_MODE_ONLY_DISTANCE;
+				navi_miles = miles;
+			} else {
+				return 1;
+			}
+		}
+		return 0;
+	case LINK_MC_NAV_DISTANCE:
+		if (n != 2) {
+			return 1;
+		}
+		navi_distance_x100 = value;
+		return 0;
+	case LINK_MC_NAV_FULL:
+		if (n != 2) {
+			return 1;
+		}
+		navi_full_distance_x10 = value;
+		return 0;
+	case LINK_MC_NAV_PROGRESS:
+		if (n != 1 || value > 100) {
+			return 1;
+		}
+		navi_progress = (uint8_t) value;
+		return 0;
+	case LINK_MC_NAV_ARROW:
+		if (n != 1 || value >= 57) {
+			return 1;
+		}
+		navi_current_arrow = navi_arrows[value];
+		return 0;
+	case LINK_MC_NAV_TEXT:
+		if (n > TEXT_MAX) {
+			return 1;
+		}
+		if (n == 0) {
+			clearNaviText();
+		} else {
+			//Строка навигации такой же короткая, как RDS: лишнее не влезает
+			convertFromUtf8(arg, (uint8_t) n, 6);
+		}
+		return 0;
+	case LINK_MC_VOLUME_MAIN:
+	case LINK_MC_VOLUME_NAV:
+	case LINK_MC_VOLUME_PHONE:
+	case LINK_MC_VOLUME_VOICE:
+	case LINK_MC_VOLUME_TA:
+		if (n != 1 || value > 30) {
+			return 1;
+		}
+		{
+			int *volume = command == LINK_MC_VOLUME_MAIN ? &main_volume
+					: command == LINK_MC_VOLUME_NAV ? &navi_volume
+					: command == LINK_MC_VOLUME_PHONE ? &phone_volume
+					: command == LINK_MC_VOLUME_VOICE ? &voice_volume : &ta_volume;
+			*volume = (int) value;
+		}
+		return 0;
+	default:
+		return 1;
 	}
 }

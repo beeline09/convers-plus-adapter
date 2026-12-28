@@ -27,20 +27,80 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
-#include <malloc.h>
 #include <inttypes.h>
-#include <wchar.h>
-#include <locale.h>
 #include "defs.h"
+#include "reverse_channel.h"
+#include "link_v2.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
+//Размеры очередей - степени двойки: индекс в них получается маской
+//Байты на приём: кадр протокола v2 доходит до 520 байтов и по USB приходит пакетами по 64 за доли миллисекунды -
+//кольцо должно вместить несколько пакетов, пока основной цикл до них не доберётся (128 хватало текстовым строкам)
+#define RX_RING_SIZE 512
+//Очередь на отправку вмещает всё, что может накопиться, пока шина не спешит: старт MP3, следом радио
+//и все периодические задания разом дают тридцать три кадра (сценарий modeswitch в симуляторе), больше
+//не находилось. Тридцати двух не хватило: один кадр терялся
+#define CAN_TX_QUEUE_SIZE 64
+#define CAN_RX_QUEUE_SIZE 16          // принятые кадры, ждущие пересылки на другую шину
 
+//Кадры уходят из очереди в почтовые ящики не чаще одного в миллисекунду: как раньше, но без ожидания
+#define CAN_SEND_INTERVAL_MS 1
+//Один пакет USB: столько контроллер кладёт в буфер конечной точки за одну передачу
+#define USB_PACKET_SIZE 64
+//Все три ящика заняты дольше этого - на шине никого нет, и накопившиеся кадры устарели
+#define CAN_STALL_MS 250
+//Кольцо на одного писателя и одного читателя: счётчики растут свободно и сворачиваются, а индекс - их младшие биты
+typedef struct {
+	uint8_t data[RX_RING_SIZE];
+	volatile uint16_t written;
+	volatile uint16_t read;
+} ByteRing;
+
+//Источник команд приложения: прерывание бросает байты в кольцо, основной цикл собирает из них кадры v2 (link_v2.c)
+typedef struct {
+	ByteRing ring;
+	uint32_t dropped;
+	LinkRx link;
+} LineSource;
+
+typedef struct {
+	uint32_t id;
+	uint8_t dlc;
+	uint8_t data[8];
+} CanFrame;
+
+//На отправку: и кладёт, и забирает основной цикл
+typedef struct {
+	CanFrame frames[CAN_TX_QUEUE_SIZE];
+	uint16_t count;
+	uint16_t first;
+	uint32_t lastSend;
+	uint32_t stalledSince;
+	uint32_t dropped;
+} CanTxQueue;
+
+//Принятые кадры: кладёт прерывание, забирает основной цикл
+typedef struct {
+	CanFrame frames[CAN_RX_QUEUE_SIZE];
+	volatile uint16_t written;
+	volatile uint16_t read;
+	volatile uint32_t dropped;
+} CanRxQueue;
+
+//Состояние выхода приложения: текстовых сообщений больше нет (протокол v2 - link_v2.c), осталось состояние передатчика
+typedef struct {
+	uint16_t length;              //всегда 0: оставлено, чтобы снимки состояния прошивки (fw-sim) читались как раньше
+	volatile uint16_t sending;    //сколько байтов передатчик читает прямо сейчас: до конца отправки их трогать нельзя
+	uint8_t ready;                //USB: хост настроил устройство и принимает передачи
+	uint32_t dropped;             //сообщения, от которых отказались, - в текстовом протоколе; теперь всегда 0
+} DebugTx;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -49,8 +109,6 @@
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
-ADC_HandleTypeDef hadc1;
-
 CAN_HandleTypeDef hcan1;
 CAN_HandleTypeDef hcan2;
 
@@ -61,57 +119,34 @@ UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
 CAN_FilterTypeDef sFilterConfig1Can1;
-CAN_RxHeaderTypeDef can1RxHeader;
 CAN_FilterTypeDef sFilterConfig1Can2;
-CAN_RxHeaderTypeDef can2RxHeader;
 
-CAN_TxHeaderTypeDef can1TxHeader;
-CAN_TxHeaderTypeDef can2TxHeader;
-
-//uint8_t tx_buff[] = {0,1,2,3,4,5,6,7,8,9};
-//uint8_t rx_buff[10];
-
-char errorMessage[ERROR_MESSAGE_MAX_SIZE] = { 0, };
-uint8_t errorExist = 0;
-
-uint8_t rx_index_usart1 = 0;
+//Последний байт каждого UART: его ждёт HAL_UART_Receive_IT
 uint8_t rx_data_usart1;
-uint8_t rx_temp_buffer_usart1[USART_BUFF_SIZE] = { 0, };
-uint8_t rx_real_data_buffer_usart1[USART_BUFF_SIZE] = { 0, };
-uint8_t rx_usart1_data_received = 0;
-
-uint8_t rx_index_usart2 = 0;
 uint8_t rx_data_usart2;
-uint8_t rx_temp_buffer_usart2[USART_BUFF_SIZE] = { 0, };
-uint8_t rx_real_data_buffer_usart2[USART_BUFF_SIZE] = { 0, };
-uint8_t rx_usart2_data_received = 0;
 
+//Команды приложения: с Bluetooth адаптера (USART1) и по USB. На USART2 когда-то был адаптер Arduino<->MCP2515
+LineSource linesUsart1;
+LineSource linesUsart2;
+LineSource linesUsb;
+
+CanTxQueue can1Tx;
+CanTxQueue can2Tx;
+CanRxQueue can1Rx;
+CanRxQueue can2Rx;
 uint32_t txMailBox = CAN_TX_MAILBOX0;
 
-uint16_t ADC_DataTemp = 0;
-uint16_t ADC_DataBat = 0;
-uint16_t ADC_DataVref = 0;
-float VDD = 0.0;
-float VBat = 0.0;
+//Состояние выходов приложения: Arduino на USART2, Bluetooth на USART1, USB
+DebugTx uart2Tx;
+DebugTx uart1Tx;
+DebugTx usbTx;
 
-float cpuTemp = 0.0;
-//float batLevel = 0.0;
-
-uint32_t can1Id = 0x000;
-uint8_t can1Dlc = 0;
-uint8_t can1Data[8];
-uint32_t can2Id = 0x000;
-uint8_t can2Dlc = 0;
-uint8_t can2Data[8];
-
+//Момент, когда приложение последний раз прислало кадр
 uint32_t lastPing = 0;
 
-uint32_t lastSendPing = 0;
+uint32_t canErrorCount = 0;
 
-uint8_t cdc_buffer[2048] = { 0, };
-char *COMMAND_ERROR = "COMMAND_ERROR";
 enum MODE mode = MODE_OFF;
-
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -122,280 +157,44 @@ static void MX_CAN2_Init(void);
 static void MX_SPI1_Init(void);
 static void MX_USART1_UART_Init(void);
 static void MX_USART2_UART_Init(void);
-static void MX_ADC1_Init(void);
 /* USER CODE BEGIN PFP */
-static void log1(char *message);
-
-const char *hVersion = "1.0.0";
-const char *bVersion = "1.0.0";
-const char *bDecription = "WithParkTranslation";
-
-void printPing(void) {
-
-	if (absolute(HAL_GetTick() - lastSendPing) >= 2000) {
-
-		char arr[256] = { 0, };
-		if (DEBUG_ENABLED == 1) {
-			sprintf(arr,
-					"{\"SystemHealth\":{\"CpuTemp\":%d,\"BatLevel\":%d,\"VddLevel\":%d,\"Uptime\":%d}, \"BoardInfo\":{\"HardwareVersion\":\"%s\", \"SoftwareVersion\":\"%s\", \"Desription\":\"%s\"}}\r\n",
-					(int) cpuTemp, (int) (VBat * 1000.0), (int) (VDD * 1000.0),
-					HAL_GetTick() / 1000, hVersion, bVersion, bDecription);
-		} else {
-			sprintf(arr,
-					"{\"SystemHealth\":{\"CpuTemp\":%d,\"Uptime\":%d}, \"BoardInfo\":{\"HardwareVersion\":\"%s\", \"SoftwareVersion\":\"%s\", \"Desription\":\"%s\"}}\r\n",
-					(int) cpuTemp, HAL_GetTick() / 1000, hVersion, bVersion,
-					bDecription);
-		}
-
-		int counter = 0;
-		for (int i = 0; i < 256; i++) {
-			if (arr[i] != 0) {
-				counter++;
-			}
-		}
-
-		sendToUart2(arr, counter);
-		sendToUart2("\r\n", 2);
-		lastSendPing = HAL_GetTick();
-	} else if (errorExist == 1) {
-		char arr[350] = { 0, };
-
-		if (DEBUG_ENABLED == 1) {
-			sprintf(arr,
-					"{\"SystemHealth\":{\"CpuTemp\":%d,\"BatLevel\":%d,\"VddLevel\":%d,\"Uptime\":%d}, \"BoardInfo\":{\"HardwareVersion\":\"%s\", \"SoftwareVersion\":\"%s\", \"Desription\":\"%s\"}, \"error\":\"%s\"}\r\n",
-					(int) cpuTemp, (int) (VBat * 1000.0), (int) (VDD * 1000.0),
-					HAL_GetTick() / 1000, hVersion, bVersion, bDecription,
-					errorMessage);
-		} else {
-			sprintf(arr,
-					"{\"SystemHealth\":{\"CpuTemp\":%d,\"Uptime\":%d}, \"BoardInfo\":{\"HardwareVersion\":\"%s\", \"SoftwareVersion\":\"%s\", \"Desription\":\"%s\"}, \"error\":\"%s\"}\r\n",
-					(int) cpuTemp, HAL_GetTick() / 1000, hVersion, bVersion,
-					bDecription, errorMessage);
-		}
-
-		errorExist = 0;
-		for (int i = 0; i < ERROR_MESSAGE_MAX_SIZE; i++) {
-			errorMessage[i] = 0;
-		}
-
-		int counter = 0;
-		for (int i = 0; i < 350; i++) {
-			if (arr[i] != 0) {
-				counter++;
-			}
-		}
-
-		sendToUart2(arr, counter);
-		sendToUart2("\r\n", 2);
-		lastSendPing = HAL_GetTick();
-	}
-}
+static void uartLinkSendNext(UART_HandleTypeDef *huart);
+static void usbLinkSendNext(void);
+static void usbHostGone(void);
+static void watchdogStart(void);
+//Строка экрана AUX и Bluetooth - кадр RDS, его шлёт та же работа, что и на радио (radio_worker.c)
+void jobRDS(void);
 
 /**
- * Парсим данные, которые пришли от Arduino<->MCP2515 адаптера
- * DEPRECATED! Убрал ардуину и подключил напрямую через  SPI
- *
- */
-void parseUsart2Message() {
-	if (rx_usart2_data_received == 1) {
-
-		int propusk = 0;
-
-		for (int i = 0; i < USART_BUFF_SIZE; i++) {
-			if ((char) rx_temp_buffer_usart2[i] != '\r'
-					&& (char) rx_temp_buffer_usart2[i] != '\n'
-					&& (char) rx_temp_buffer_usart2[i] != '\000') {
-				rx_real_data_buffer_usart2[i - propusk] =
-						rx_temp_buffer_usart2[i];
-			} else {
-				propusk++;
-			}
-		}
-
-		if (propusk > 0) {
-			for (int i = USART_BUFF_SIZE - 1; i >= USART_BUFF_SIZE - propusk;
-					i--) {
-				rx_real_data_buffer_usart2[i] = 0;
-			}
-		}
-
-		rx_index_usart2 = 0;
-		if (checkBufferEmpty(rx_real_data_buffer_usart2,
-				sizeof(rx_real_data_buffer_usart2)) == HAL_OK) {
-
-			int newSize = 0;
-			while (newSize < USART_BUFF_SIZE
-					&& rx_real_data_buffer_usart2[newSize] != 0) {
-				newSize++;
-			}
-
-			if (newSize > 0) {
-				uint8_t realMessage[newSize];
-				for (int i = 0; i < newSize; i++) {
-					realMessage[i] = rx_real_data_buffer_usart2[i];
-				}
-
-				//Теперь работаем с реальными данными. Надо парсить
-				parseCommand(realMessage, newSize);
-
-				/*//А теперь работаем с реальными данными
-				 //Проверяем если это наши реальные данные
-				 if (newSize > 2 && realMessage[0] == 't'
-				 && realMessage[1] != 't') {
-
-				 char str_id[4];
-				 for (int i = 1; i < 4; i++) {
-				 str_id[i - 1] = realMessage[i];
-				 }
-				 str_id[3] = 0;
-
-				 char cDlc[1];
-				 cDlc[0] = realMessage[4];
-
-				 int can_id = (int) strtol(str_id, NULL, 16);
-				 int can_dlc = (int) strtol(cDlc, NULL, 10);
-
-				 if (can_id > 0 && can_dlc > 0) {
-				 uint8_t can_data[can_dlc];
-				 for (int i = 0; i < can_dlc; i++) {
-				 char bt[2];
-				 bt[0] = realMessage[(i * 2) + 5];
-				 bt[1] = realMessage[(i * 2) + 6];
-				 can_data[i] = (int) strtol(bt, NULL, 16);
-				 }
-
-				 int crc_start = can_dlc * 2 + 5;
-				 if (crc_start < newSize + 1) {
-				 int crc_size = newSize - (crc_start + 1);
-				 char crc[crc_size];
-				 for (int i = 0; i < crc_size; i++) {
-				 crc[i] = realMessage[i + crc_start + 1];
-				 }
-
-				 int cs = (int) strtol(crc, NULL, 10);
-
-				 if (cs > 0) {
-				 long check_summ = can_id;
-				 check_summ += can_dlc;
-				 for (int i = 0; i < can_dlc; i++) {
-				 check_summ += can_data[i];
-				 }
-
-				 if (cs == check_summ) {
-				 //ура!!! Мы получили 100% достверные данные!!!
-				 HAL_GPIO_TogglePin(D4_GPIO_Port,
-				 D4_Pin);
-				 sendToCan2(can_id, can_dlc, can_data);
-				 }
-				 }
-				 }
-				 }
-				 }*/
-
-			}
-		}
-
-		rx_usart2_data_received = 0;
-	}
-}
-
-/**
- * Парсим данные с Bluetooth адаптера
- * Сюда буду приходить все команды от приложения в ГУ
- */
-void parseUsart1Message() {
-
-	if (rx_usart1_data_received == 1) {
-
-		int propusk = 0;
-
-		for (int i = 0; i < USART_BUFF_SIZE; i++) {
-			if ((char) rx_temp_buffer_usart1[i] != 10
-					&& (char) rx_temp_buffer_usart1[i] != 13
-					&& (char) rx_temp_buffer_usart1[i] != 0) {
-				rx_real_data_buffer_usart1[i - propusk] =
-						rx_temp_buffer_usart1[i];
-			} else {
-				propusk++;
-			}
-		}
-
-		if (propusk > 0) {
-			for (int i = USART_BUFF_SIZE - 1; i >= USART_BUFF_SIZE - propusk;
-					i--) {
-				rx_real_data_buffer_usart1[i] = 0;
-			}
-		}
-
-		if (checkBufferEmpty(rx_real_data_buffer_usart1,
-				sizeof(rx_real_data_buffer_usart2)) == HAL_OK) {
-
-			int newSize = 0;
-			while (newSize < USART_BUFF_SIZE
-					&& rx_real_data_buffer_usart1[newSize] != 0) {
-				newSize++;
-			}
-
-			if (newSize > 0) {
-				uint8_t realMessage[newSize];
-				for (int i = 0; i < newSize; i++) {
-					realMessage[i] = rx_real_data_buffer_usart1[i];
-				}
-
-				//Теперь работаем с реальными данными. Надо парсить
-				parseCommand(realMessage, sizeof(realMessage));
-				lastPing = HAL_GetTick();
-			}
-		}
-		rx_index_usart1 = 0;
-		rx_usart1_data_received = 0;
-	}
-
-}
-
-/**
- * Основная функция, которая будет задавать режим и прочее
- */
-
-/**
- * Проверяем есть-ли сообщение в CAN1
- * Если есть, то передаем его в магнтолу
+ * Проверяем, есть ли сообщения в CAN1
+ * Если есть, то передаём их в магнитолу
  * Вообще, все, что приходит из CAN1 передается сразу в CAN2 - в ГУ.
  */
-void checkCan1Message() {
-	if (can1Id > 0x000) {
-		HAL_GPIO_TogglePin(D2_GPIO_Port, D2_Pin);
-		sendToCan2(can1Id, can1Dlc, can1Data);
-		can1Id = 0x000;
-	}
-}
+void checkCan1Message(void);
 
 /**
- * Проверяем, есть-ли сообщение к CAN2 (ГУ)
+ * Проверяем, есть ли сообщение к CAN2 (ГУ)
  * ловим айди 2E3 и смотрим выключена магнитола или нет
  * Все остальное должно управляться логикой
  * Если нет пинга от приложения в ГУ, то надо пробрасывать все
  * иначе, обрабатываем пакет - определяем включена магнитола или нет.
  */
-void checkCan2Message() {
-	if (can2Id > 0x000) {
-		HAL_GPIO_TogglePin(D3_GPIO_Port, D3_Pin);
-		if (DEBUG_ENABLED) {
-//			HAL_UART_Transmit(&huart2, "Can2DataReceived\r\n",
-//					strlen("Can2DataReceived\r\n"), 1000);
-		}
+void checkCan2Message(void);
 
-		//Если еще не было команд от ГУ в течение 10 сек
-		if (lastPing == 0 || HAL_GetTick() - lastPing > 1000 * 10) {
-			//Если получены реальные данные, то отправляем их в КАН1
+/**
+ * Данные, которые раньше приходили от Arduino<->MCP2515 адаптера
+ */
+void parseUsart2Message(void);
 
-//			sendToCan1(can2Id, can2Dlc, can2Data);
+/**
+ * Команды приложения - с Bluetooth адаптера (USART1) и по USB
+ */
+void parseAppCommands(void);
 
-		}
-		can2Id = 0x000;
-	}
-
-}
+//Всё, что накопилось в очередях, уходит без ожидания
+void canTransmit(void);
+void uartTransmit(void);
+void usbTransmit(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -410,7 +209,7 @@ void checkCan2Message() {
 int main(void)
 {
   /* USER CODE BEGIN 1 */
-	setlocale(LC_ALL, "UTF-8");
+
   /* USER CODE END 1 */
 
   /* MCU Configuration--------------------------------------------------------*/
@@ -419,7 +218,10 @@ int main(void)
   HAL_Init();
 
   /* USER CODE BEGIN Init */
-
+	//Сторожевой таймер настраивается первым делом: после сброса он может уже считать - тогда у программы
+	//есть доли секунды, а не четыре секунды, чтобы до сюда добраться
+	__HAL_DBGMCU_FREEZE_IWDG();
+	watchdogStart();
   /* USER CODE END Init */
 
   /* Configure the system clock */
@@ -436,10 +238,8 @@ int main(void)
   MX_SPI1_Init();
   MX_USART1_UART_Init();
   MX_USART2_UART_Init();
-  MX_ADC1_Init();
   MX_USB_DEVICE_Init();
   /* USER CODE BEGIN 2 */
-
 	HAL_GPIO_TogglePin(D2_GPIO_Port, D2_Pin);
 	HAL_GPIO_TogglePin(D3_GPIO_Port, D3_Pin);
 	HAL_GPIO_TogglePin(D4_GPIO_Port, D4_Pin);
@@ -452,11 +252,7 @@ int main(void)
 
 	HAL_UART_Receive_IT(&huart1, &rx_data_usart1, 1);
 	HAL_UART_Receive_IT(&huart2, &rx_data_usart2, 1);
-
-	HAL_ADC_Start_IT(&hadc1);
-	HAL_ADCEx_InjectedStart_IT(&hadc1);
-
-  /* USER CODE END 2 */
+/* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
@@ -467,38 +263,56 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
 
-		printPing();
-
 		checkCan1Message();
 		checkCan2Message();
-//		checkMode();
-		parseUsart2Message();
-		parseUsart1Message();
 
-//Если пинг от устройства получен, значит отрабатываем логику. Иначе отработает код из checkCan2Message()
-//		if (!(lastPing == 0 || HAL_GetTick() - lastPing > 1000 * 10)) {
-		volumesDoWork();
-		int isOff = 0;
-		if (mode == MODE_MP3) {
-			mp3DoWork();
-		} else if (mode == MODE_AUX) {
-			auxDoWork();
-		} else if (mode == MODE_BLUETOOTH) {
-			//Пока замещаем аухом, потом сделаю либо режим блютуз, либо ipod
-			auxDoWork();
-		} else if (mode == MODE_OFF) {
-			isOff = 1;
-		} else if (mode == MODE_RADIO) {
-			radioDoWork();
+		parseUsart2Message();
+		parseAppCommands();
+
+		//Циклические кадры приложения уходят в любом режиме: где задан такой кадр, собственного кадра адаптера там нет
+		cyclicDoWork();
+
+		//Сообщение приложения приборке по частям и приём её сообщений (протокол v2)
+		linkV2DoWork();
+
+		if (mode == MODE_RAW) {
+			//«Сырая магнитола»: на шину автомобиля уходят только кадры приложения - циклические (SET_FRAME)
+			//и разовые (SEND_FRAME); собственные работы адаптера молчат
+		} else {
+			volumesDoWork();
+			int isOff = 0;
+			if (mode == MODE_MP3) {
+				mp3DoWork();
+			} else if (mode == MODE_AUX) {
+				auxDoWork();
+				//Строка экрана AUX - это кадр RDS (1E9): на нём название трека, как на радио
+				jobRDS();
+			} else if (mode == MODE_BLUETOOTH) {
+				//Пока замещаем аухом, потом сделаю либо режим блютуз, либо ipod
+				auxDoWork();
+				jobRDS();
+			} else if (mode == MODE_OFF) {
+				isOff = 1;
+			} else if (mode == MODE_RADIO) {
+				radioDoWork();
+			}
+
+			mainDoWork(isOff);
+
+			naviDoWork();
 		}
 
-		mainDoWork(isOff);
+		//Всё, что накопили задания и шлюзы, уходит дальше без ожидания
+		canTransmit();
+		uartTransmit();
+		usbTransmit();
 
-		naviDoWork();
-//		}
+		//Сторожевой таймер видит, что цикл жив
+		IWDG->KR = 0xAAAA;
 
-		uint8_t usbBuff[512] = { 0, };
-
+		//До следующего прерывания - байта с UART или USB, кадра CAN, конца отправки или тика - делать нечего,
+		//и процессор спит, а не крутится вхолостую
+		__WFI();
 	}
   /* USER CODE END 3 */
 }
@@ -547,100 +361,6 @@ void SystemClock_Config(void)
 }
 
 /**
-  * @brief ADC1 Initialization Function
-  * @param None
-  * @retval None
-  */
-static void MX_ADC1_Init(void)
-{
-
-  /* USER CODE BEGIN ADC1_Init 0 */
-
-  /* USER CODE END ADC1_Init 0 */
-
-  ADC_ChannelConfTypeDef sConfig = {0};
-  ADC_InjectionConfTypeDef sConfigInjected = {0};
-
-  /* USER CODE BEGIN ADC1_Init 1 */
-
-  /* USER CODE END ADC1_Init 1 */
-  /** Configure the global features of the ADC (Clock, Resolution, Data Alignment and number of conversion)
-  */
-  hadc1.Instance = ADC1;
-  hadc1.Init.ClockPrescaler = ADC_CLOCK_SYNC_PCLK_DIV8;
-  hadc1.Init.Resolution = ADC_RESOLUTION_12B;
-  hadc1.Init.ScanConvMode = ENABLE;
-  hadc1.Init.ContinuousConvMode = ENABLE;
-  hadc1.Init.DiscontinuousConvMode = DISABLE;
-  hadc1.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_NONE;
-  hadc1.Init.ExternalTrigConv = ADC_SOFTWARE_START;
-  hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
-  hadc1.Init.NbrOfConversion = 3;
-  hadc1.Init.DMAContinuousRequests = DISABLE;
-  hadc1.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
-  if (HAL_ADC_Init(&hadc1) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /** Configure for the selected ADC regular channel its corresponding rank in the sequencer and its sample time.
-  */
-  sConfig.Channel = ADC_CHANNEL_TEMPSENSOR;
-  sConfig.Rank = 1;
-  sConfig.SamplingTime = ADC_SAMPLETIME_3CYCLES;
-  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /** Configure for the selected ADC regular channel its corresponding rank in the sequencer and its sample time.
-  */
-  sConfig.Rank = 2;
-  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /** Configure for the selected ADC regular channel its corresponding rank in the sequencer and its sample time.
-  */
-  sConfig.Rank = 3;
-  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /** Configures for the selected ADC injected channel its corresponding rank in the sequencer and its sample time
-  */
-  sConfigInjected.InjectedChannel = ADC_CHANNEL_VREFINT;
-  sConfigInjected.InjectedRank = 1;
-  sConfigInjected.InjectedNbrOfConversion = 3;
-  sConfigInjected.InjectedSamplingTime = ADC_SAMPLETIME_3CYCLES;
-  sConfigInjected.ExternalTrigInjecConvEdge = ADC_EXTERNALTRIGINJECCONVEDGE_NONE;
-  sConfigInjected.ExternalTrigInjecConv = ADC_INJECTED_SOFTWARE_START;
-  sConfigInjected.AutoInjectedConv = ENABLE;
-  sConfigInjected.InjectedDiscontinuousConvMode = DISABLE;
-  sConfigInjected.InjectedOffset = 0;
-  if (HAL_ADCEx_InjectedConfigChannel(&hadc1, &sConfigInjected) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /** Configures for the selected ADC injected channel its corresponding rank in the sequencer and its sample time
-  */
-  sConfigInjected.InjectedRank = 2;
-  if (HAL_ADCEx_InjectedConfigChannel(&hadc1, &sConfigInjected) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /** Configures for the selected ADC injected channel its corresponding rank in the sequencer and its sample time
-  */
-  sConfigInjected.InjectedRank = 3;
-  if (HAL_ADCEx_InjectedConfigChannel(&hadc1, &sConfigInjected) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /* USER CODE BEGIN ADC1_Init 2 */
-
-  /* USER CODE END ADC1_Init 2 */
-
-}
-
-/**
   * @brief CAN1 Initialization Function
   * @param None
   * @retval None
@@ -662,7 +382,7 @@ static void MX_CAN1_Init(void)
   hcan1.Init.TimeSeg1 = CAN_BS1_13TQ;
   hcan1.Init.TimeSeg2 = CAN_BS2_2TQ;
   hcan1.Init.TimeTriggeredMode = DISABLE;
-  hcan1.Init.AutoBusOff = DISABLE;
+  hcan1.Init.AutoBusOff = ENABLE;
   hcan1.Init.AutoWakeUp = ENABLE;
   hcan1.Init.AutoRetransmission = ENABLE;
   hcan1.Init.ReceiveFifoLocked = DISABLE;
@@ -735,7 +455,7 @@ static void MX_CAN2_Init(void)
   hcan2.Init.TimeSeg1 = CAN_BS1_13TQ;
   hcan2.Init.TimeSeg2 = CAN_BS2_2TQ;
   hcan2.Init.TimeTriggeredMode = DISABLE;
-  hcan2.Init.AutoBusOff = DISABLE;
+  hcan2.Init.AutoBusOff = ENABLE;
   hcan2.Init.AutoWakeUp = ENABLE;
   hcan2.Init.AutoRetransmission = ENABLE;
   hcan2.Init.ReceiveFifoLocked = DISABLE;
@@ -759,31 +479,26 @@ static void MX_CAN2_Init(void)
 
 	if (HAL_CAN_ConfigFilter(&hcan2, &sFilterConfig1Can2) != HAL_OK) {
 		Error_Handler();
-		log1("Error apply CAN2 Filter");
 	}
 
 	//включаем периферию
 	if (HAL_CAN_Start(&hcan2) != HAL_OK) {
 		Error_Handler();
-		log1("Error start CAN2");
 	}
 
 	//Активируем обработчики прерывания
 	if (HAL_CAN_ActivateNotification(&hcan2, CAN_IT_RX_FIFO0_MSG_PENDING)
 			!= HAL_OK) {
 		Error_Handler();
-		log1("Error Activate Notification CAN2 FIFO0");
 	}
 
 	if (HAL_CAN_ActivateNotification(&hcan2, CAN_IT_RX_FIFO1_MSG_PENDING)
 			!= HAL_OK) {
 		Error_Handler();
-		log1("Error Activate Notification CAN2 FIFO1");
 	}
 
 	if (HAL_CAN_ActivateNotification(&hcan2, CAN_IT_ERROR) != HAL_OK) {
 		Error_Handler();
-		log1("Error Activate NotificationError CAN2");
 	}
   /* USER CODE END CAN2_Init 2 */
 
@@ -951,293 +666,381 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+/* ==================== Приём команд ==================== */
 
-int checkBufferEmpty(uint8_t *buffer, int size) {
-	for (int i = 0; i < size; i++) {
-		if (buffer[i] > 0) {
-			return HAL_OK;
-			break;
-		}
+//Вызывается из прерывания: байт падает в кольцо, остальное сделает основной цикл
+void lineByte(LineSource *source, uint8_t byte) {
+	ByteRing *ring = &source->ring;
+	if ((uint16_t) (ring->written - ring->read) >= RX_RING_SIZE) {
+		//Кольцо полно: основной цикл не успевает, байт теряется
+		source->dropped++;
+		return;
 	}
+	ring->data[ring->written & (RX_RING_SIZE - 1)] = byte;
+	ring->written++;
+}
 
-	return HAL_ERROR;
+/**
+ * Достаёт из кольца всё, что пришло с прошлого прохода цикла, и разбирает собранные кадры v2.
+ *
+ * Кадр - от разделителя до разделителя (нулевой байт); байты между ними идут в декодер COBS (link_v2.c).
+ * Текстового протокола в прошивке нет: строка старого приложения, как и любой мусор, кадром не собирается
+ * и молча выбрасывается
+ */
+static void applyFrames(LineSource *source, uint8_t port) {
+	ByteRing *ring = &source->ring;
+	while (ring->read != ring->written) {
+		uint8_t byte = ring->data[ring->read & (RX_RING_SIZE - 1)];
+		ring->read++;
+		if (byte == 0) {
+			if (linkRxEnd(&source->link)) {
+				linkV2Handle(port, source->link.frame, source->link.length);
+				lastPing = HAL_GetTick();
+			}
+			linkRxReset(&source->link);
+			continue;
+		}
+		linkRxByte(&source->link, byte);
+	}
+}
+
+//Разбирает всё, что накопилось в источнике с прошлого прохода цикла: port - выход (DEBUG_*), которым приложению отвечают
+static void applyLines(LineSource *source, uint8_t port) {
+	applyFrames(source, port);
+}
+
+void parseAppCommands(void) {
+	applyLines(&linesUsart1, DEBUG_USART1);
+	applyLines(&linesUsb, DEBUG_USB);
+}
+
+void parseUsart2Message(void) {
+	applyLines(&linesUsart2, DEBUG_UART2);
+}
+
+/**
+ * Данные, принятые по USB Virtual ComPort - те же команды приложения, что приходят по USART1.
+ * Вызывается из прерывания USB, поэтому байты здесь только попадают в кольцо,
+ * а разбирает их основной цикл - parseAppCommands()
+ */
+void cdc_received_data(uint8_t *buff, uint16_t length) {
+	for (uint16_t i = 0; i < length; i++) {
+		lineByte(&linesUsb, buff[i]);
+	}
 }
 
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart) {
-//	HAL_GPIO_TogglePin(D3_GPIO_Port, D3_Pin);
-//	 HAL_UART_Transmit(&huart1, "FDDDD", sizeof("FDDDD"), 1000);
-
 	if (huart->Instance == USART1) {
-		if (rx_index_usart1 == 0) {
-			for (int i = 0; i < USART_BUFF_SIZE; i++) {
-				rx_temp_buffer_usart1[i] = 0;
-				rx_real_data_buffer_usart1[i] = 0;
-			}
-		}
-
-		if (rx_data_usart1 != 13 && rx_data_usart1 != 10) {
-			if (rx_index_usart1 < USART_BUFF_SIZE) {
-				rx_temp_buffer_usart1[rx_index_usart1] = (char) rx_data_usart1;
-				rx_index_usart1++;
-			}
-		} else {
-			rx_usart1_data_received = 1;
-		}
-
-		HAL_UART_Receive_IT(&huart1, &rx_data_usart1, 1);
+		lineByte(&linesUsart1, rx_data_usart1);
+		HAL_UART_Receive_IT(huart, &rx_data_usart1, 1);
 	}
-
-	//Обабатываем все, что получили от Arduino<->MCP2515 адаптера
+	//Обрабатываем всё, что получили от Arduino<->MCP2515 адаптера
 	if (huart->Instance == USART2) {
-		if (rx_index_usart2 == 0) {
-			for (int i = 0; i < USART_BUFF_SIZE; i++) {
-				rx_temp_buffer_usart2[i] = 0;
-			}
-		} else if (USART_BUFF_SIZE - rx_index_usart2 == 1) {
-			rx_index_usart2 = 0;
-			for (int i = 0; i < USART_BUFF_SIZE; i++) {
-				rx_temp_buffer_usart2[i] = 0;
-			}
-		}
-
-		if (rx_data_usart2 != 13) {
-			rx_temp_buffer_usart2[rx_index_usart2] = (char) rx_data_usart2;
-			rx_index_usart2++;
-		} else {
-			rx_usart2_data_received = 1;
-		}
-
-		HAL_UART_Receive_IT(&huart2, &rx_data_usart2, 1);
+		lineByte(&linesUsart2, rx_data_usart2);
+		HAL_UART_Receive_IT(huart, &rx_data_usart2, 1);
 	}
+}
 
+/**
+ * Помехи на линии или пропущенный байт останавливают приём внутри HAL - сам он больше не запустится,
+ * и команды перестанут приниматься до перезагрузки. Здесь приём запускается заново
+ */
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart) {
+	//Флаги ошибок сбрасываются чтением регистра состояния, а затем регистра данных
+	__HAL_UART_CLEAR_OREFLAG(huart);
+	__HAL_UART_CLEAR_NEFLAG(huart);
+	__HAL_UART_CLEAR_FEFLAG(huart);
+	__HAL_UART_CLEAR_PEFLAG(huart);
+	huart->ErrorCode = HAL_UART_ERROR_NONE;
+	//Кроме переполнения HAL приём не прерывает - там он продолжится сам
+	if (huart->RxState != HAL_UART_STATE_READY) {
+		return;
+	}
+	if (huart->Instance == USART1) {
+		HAL_UART_Receive_IT(huart, &rx_data_usart1, 1);
+	}
+	if (huart->Instance == USART2) {
+		HAL_UART_Receive_IT(huart, &rx_data_usart2, 1);
+	}
+}
+
+/* ==================== CAN ==================== */
+
+//Вызывается из прерывания: выгребает из FIFO контроллера всё, что накопилось
+static void canFramesReceived(CanRxQueue *queue, CAN_HandleTypeDef *hcan, uint32_t fifo) {
+	CAN_RxHeaderTypeDef header;
+	uint8_t data[8];
+	while (HAL_CAN_GetRxMessage(hcan, fifo, &header, data) == HAL_OK) {
+		if ((uint16_t) (queue->written - queue->read) >= CAN_RX_QUEUE_SIZE) {
+			//Основной цикл не успевает пересылать: кадр теряется
+			queue->dropped++;
+			continue;
+		}
+		CanFrame *frame = &queue->frames[queue->written & (CAN_RX_QUEUE_SIZE - 1)];
+		frame->id = header.StdId;
+		frame->dlc = header.DLC < 8 ? header.DLC : 8;
+		for (int i = 0; i < 8; i++) {
+			frame->data[i] = data[i];
+		}
+		queue->written++;
+	}
 }
 
 void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan) {
+	canFramesReceived(hcan == &hcan1 ? &can1Rx : &can2Rx, hcan, CAN_RX_FIFO0);
+}
 
-	if (hcan == &hcan1) {
-		uint8_t aData[8];
-		if (HAL_CAN_GetRxMessage(hcan, CAN_RX_FIFO0, &can1RxHeader, aData)
-				!= HAL_OK) {
-			Error_Handler();
-		} else {
+void HAL_CAN_RxFifo1MsgPendingCallback(CAN_HandleTypeDef *hcan) {
+	canFramesReceived(hcan == &hcan1 ? &can1Rx : &can2Rx, hcan, CAN_RX_FIFO1);
+}
 
-			can1Id = can1RxHeader.StdId;
-			can1Dlc = can1RxHeader.DLC;
+//С включённым автоматическим выходом из bus-off контроллер возвращается на шину сам
+void HAL_CAN_ErrorCallback(CAN_HandleTypeDef *hcan) {
+	(void) hcan;
+	canErrorCount++;
+}
 
-			for (int i = 0; i < can1Dlc; i++) {
-				can1Data[i] = aData[i];
-			}
-
-			//HAL_GPIO_TogglePin(D2_GPIO_Port, D2_Pin);
-
-			/*			char charArray[5];  two bytes of hex = 4 characters, plus NULL terminator
-
-			 if (can1RxHeader.StdId <= 0xFFFF) {
-			 sprintf(&charArray[0], "%0x03X", (int) can1RxHeader.StdId);
-			 }
-			 HAL_UART_Transmit(&huart1, "CAN1 Message with ID: ",
-			 sizeof("CAN1 Message with ID:"), 1000);
-			 HAL_UART_Transmit(&huart1, charArray, 3, 1000);
-			 HAL_UART_Transmit(&huart1, "\r\n", sizeof("\r\n"), 1000);*/
-		}
-
-	} else if (hcan == &hcan2) {
-		uint8_t aData[8];
-		if (HAL_CAN_GetRxMessage(hcan, CAN_RX_FIFO0, &can2RxHeader, aData)
-				!= HAL_OK) {
-			Error_Handler();
-		} else {
-			can2Id = can2RxHeader.StdId;
-			can2Dlc = can2RxHeader.DLC;
-
-			for (int i = 0; i < can2Dlc; i++) {
-				can2Data[i] = aData[i];
-			}
-
-			//HAL_GPIO_TogglePin(D3_GPIO_Port, D3_Pin);
-
-			/*			char charArray[5];  two bytes of hex = 4 characters, plus NULL terminator
-
-			 if (can2RxHeader.StdId <= 0xFFFF) {
-			 sprintf(&charArray[0], "%0x03X", (int) can2RxHeader.StdId);
-			 }
-
-			 //		HAL_GPIO_TogglePin(D3_GPIO_Port, D3_Pin);
-			 HAL_UART_Transmit(&huart1, "CAN2 Message with ID: ",
-			 sizeof("CAN1 Message with ID:"), 1000);
-			 HAL_UART_Transmit(&huart1, charArray, 3, 1000);
-			 HAL_UART_Transmit(&huart1, "\r\n", sizeof("\r\n"), 1000);*/
-		}
-
+static int canRxPop(CanRxQueue *queue, CanFrame *frame) {
+	if (queue->read == queue->written) {
+		return 0;
 	}
-
+	*frame = queue->frames[queue->read & (CAN_RX_QUEUE_SIZE - 1)];
+	queue->read++;
+	return 1;
 }
 
-void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef *hadc1) {
-	long bat = HAL_ADCEx_InjectedGetValue(hadc1, ADC_INJECTED_RANK_1);
-	long temp = HAL_ADCEx_InjectedGetValue(hadc1, ADC_INJECTED_RANK_2);
-	long vref = HAL_ADCEx_InjectedGetValue(hadc1, ADC_INJECTED_RANK_3);
-
-	VDD = 1.20 * 4096.0 / vref;
-	VBat = 1.20 * 4096.0 / bat;
-
-	float tt = temp;
-	tt *= 3300;
-	tt /= 0xfff; //Reading in mV
-	tt /= (float) 1000.0; //Reading in Volts
-	tt -= (float) 0.760; // Subtract the reference voltage at 25°C
-	tt /= (float) .0025; // Divide by slope 2.5mV
-	tt += (float) 25.0; // Add the 25°C
-	cpuTemp = tt;
-
+void checkCan1Message(void) {
+	CanFrame frame;
+	while (canRxPop(&can1Rx, &frame)) {
+		HAL_GPIO_TogglePin(D2_GPIO_Port, D2_Pin);
+		//Запрос приборки к головному устройству: о нём узнаёт приложение, оно же и отвечает
+		clusterFrameReceived(frame.id, frame.data, frame.dlc);
+		sendToCan2(frame.id, frame.dlc, frame.data);
+	}
 }
 
-void log1(char *message) {
-	HAL_UART_Transmit(&huart2, message, sizeof(message), 1000);
+void checkCan2Message(void) {
+	CanFrame frame;
+	while (canRxPop(&can2Rx, &frame)) {
+		HAL_GPIO_TogglePin(D3_GPIO_Port, D3_Pin);
+		//Кадры с шины магнитолы дальше пока не идут
+	}
+}
+
+//Кладёт кадр в очередь - в почтовый ящик он уйдёт в конце прохода цикла
+static void canSend(CanTxQueue *queue, uint32_t packetId, uint8_t dlc, const uint8_t aData[]) {
+	if (queue->count == CAN_TX_QUEUE_SIZE) {
+		queue->dropped++;
+		return;
+	}
+	CanFrame *frame = &queue->frames[(queue->first + queue->count) & (CAN_TX_QUEUE_SIZE - 1)];
+	frame->id = packetId;
+	frame->dlc = dlc < 8 ? dlc : 8;
+	//Массив вызывающего может быть короче восьми байт: дополнительные байты кадра в него не заходят
+	for (int i = 0; i < 8; i++) {
+		frame->data[i] = i < frame->dlc ? aData[i] : 0;
+	}
+	queue->count++;
 }
 
 /**
  * Шина CAN1 идет в MM шину автомобиля
  */
-void sendToCan1(uint32_t packetId, uint8_t dlc, uint8_t aData[]) {
-	CAN_TxHeaderTypeDef canTxHeader;
-	canTxHeader.DLC = dlc;
-	canTxHeader.ExtId = 0;
-	canTxHeader.StdId = packetId;
-	canTxHeader.RTR = CAN_RTR_DATA;
-	canTxHeader.IDE = CAN_ID_STD;
-	canTxHeader.TransmitGlobalTime = DISABLE;
-
-	HAL_CAN_AddTxMessage(&hcan1, &canTxHeader, aData, &txMailBox);
-
-	if (DEBUG_ENABLED) {
-
-		uint8_t msg[128] = { 0, };
-
-		if (dlc == 1) {
-			sprintf(msg, "CAN1TX ID: 0x%03X, Data: 0x%02X\r\n", (int) packetId,
-					aData[0]);
-		} else if (dlc == 2) {
-			sprintf(msg, "CAN1TX ID: 0x%03X, Data: 0x%02X 0x%02X\r\n",
-					(int) packetId, aData[0], aData[1]);
-		} else if (dlc == 3) {
-			sprintf(msg, "CAN1TX ID: 0x%03X, Data: 0x%02X 0x%02X 0x%02X\r\n",
-					(int) packetId, aData[0], aData[1], aData[2]);
-		} else if (dlc == 4) {
-			sprintf(msg,
-					"CAN1TX ID: 0x%03X, Data: 0x%02X 0x%02X 0x%02X 0x%02X\r\n",
-					(int) packetId, aData[0], aData[1], aData[2], aData[3]);
-		} else if (dlc == 5) {
-			sprintf(msg,
-					"CAN1TX ID: 0x%03X, Data: 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X\r\n",
-					(int) packetId, aData[0], aData[1], aData[2], aData[3],
-					aData[4]);
-		} else if (dlc == 6) {
-			sprintf(msg,
-					"CAN1TX ID: 0x%03X, Data: 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X\r\n",
-					(int) packetId, aData[0], aData[1], aData[2], aData[3],
-					aData[4], aData[5]);
-		} else if (dlc == 7) {
-			sprintf(msg,
-					"CAN1TX ID: 0x%03X, Data: 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X\r\n",
-					(int) packetId, aData[0], aData[1], aData[2], aData[3],
-					aData[4], aData[5], aData[6]);
-		} else if (dlc == 8) {
-			sprintf(msg,
-					"CAN1TX ID: 0x%03X, Data: 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X\r\n",
-					(int) packetId, aData[0], aData[1], aData[2], aData[3],
-					aData[4], aData[5], aData[6], aData[7]);
-		}
-
-		uint8_t k = 0;
-		for (int i = 0; i < 128; i++) {
-			k = i;
-			if (msg[i] == 0) {
-				break;
-			}
-		}
-		if (k > 0 == 1) {
-//		CDC_Transmit_FS(msg, k);
-//			sendToUart2(msg, k);
-			HAL_Delay(1);
-		}
+void sendToCan1(uint32_t packetId, uint8_t dlc, const uint8_t aData[]) {
+	//Пока приложение передаёт на этом id своё сообщение, кадры заданий адаптера оборвали бы его приём
+	if (appBusyOn(packetId)) {
+		return;
 	}
+	//Циклический кадр приложения на этом id заменяет собственный кадр адаптера - в любом режиме: так выключатели
+	//устройств приложения (телефонный модуль, чейнджер, USB) действуют и в режимах M1...M4
+	if (cyclicActive(packetId)) {
+		return;
+	}
+	//А когда приложение изобразило магнитолу без этого устройства, его кадр и вовсе не должен уходить
+	if (ownFrameMuted(packetId)) {
+		return;
+	}
+	canSend(&can1Tx, packetId, dlc, aData);
+}
+
+//Тот же путь без условий: для приложения, оно само решает, что и когда посылать
+void sendToCan1Direct(uint32_t packetId, uint8_t dlc, const uint8_t aData[]) {
+	canSend(&can1Tx, packetId, dlc, aData);
 }
 
 /**
  * Шина CAN2 идет в MM шину магнитолы
  */
-void sendToCan2(uint32_t packetId, uint8_t dlc, uint8_t aData[]) {
-	CAN_TxHeaderTypeDef canTxHeader;
-	canTxHeader.DLC = dlc;
-	canTxHeader.ExtId = 0;
-	canTxHeader.StdId = packetId;
-	canTxHeader.RTR = CAN_RTR_DATA;
-	canTxHeader.IDE = CAN_ID_STD;
-	canTxHeader.TransmitGlobalTime = DISABLE;
+void sendToCan2(uint32_t packetId, uint8_t dlc, const uint8_t aData[]) {
+	canSend(&can2Tx, packetId, dlc, aData);
+}
 
-	HAL_CAN_AddTxMessage(&hcan2, &canTxHeader, aData, &txMailBox);
-
-	uint8_t msg[128] = { 0, };
-
-	if (dlc == 1) {
-		sprintf(&msg, "CAN2TX ID: 0x%03X, Data: 0x%02X\r\n", (int) packetId,
-				aData[0]);
-	} else if (dlc == 2) {
-		sprintf(&msg, "CAN2TX ID: 0x%03X, Data: 0x%02X 0x%02X\r\n",
-				(int) packetId, aData[0], aData[1]);
-	} else if (dlc == 3) {
-		sprintf(&msg, "CAN2TX ID: 0x%03X, Data: 0x%02X 0x%02X 0x%02X\r\n",
-				(int) packetId, aData[0], aData[1], aData[2]);
-	} else if (dlc == 4) {
-		sprintf(&msg,
-				"CAN2TX ID: 0x%03X, Data: 0x%02X 0x%02X 0x%02X 0x%02X\r\n",
-				(int) packetId, aData[0], aData[1], aData[2], aData[3]);
-	} else if (dlc == 5) {
-		sprintf(&msg,
-				"CAN2TX ID: 0x%03X, Data: 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X\r\n",
-				(int) packetId, aData[0], aData[1], aData[2], aData[3],
-				aData[4]);
-	} else if (dlc == 6) {
-		sprintf(&msg,
-				"CAN2TX ID: 0x%03X, Data: 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X\r\n",
-				(int) packetId, aData[0], aData[1], aData[2], aData[3],
-				aData[4], aData[5]);
-	} else if (dlc == 7) {
-		sprintf(&msg,
-				"CAN2TX ID: 0x%03X, Data: 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X\r\n",
-				(int) packetId, aData[0], aData[1], aData[2], aData[3],
-				aData[4], aData[5], aData[6]);
-	} else if (dlc == 8) {
-		sprintf(&msg,
-				"CAN2TX ID: 0x%03X, Data: 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X\r\n",
-				(int) packetId, aData[0], aData[1], aData[2], aData[3],
-				aData[4], aData[5], aData[6], aData[7]);
+//Переносит из очереди в почтовый ящик один кадр, если пришло его время
+static void canTransmitQueue(CAN_HandleTypeDef *handle, CanTxQueue *queue) {
+	if (queue->count == 0) {
+		return;
 	}
-
-	uint8_t k = 0;
-	for (int i = 0; i < 128; i++) {
-		k = i;
-		if (msg[i] == 0) {
-			break;
+	uint32_t now = HAL_GetTick();
+	if (HAL_CAN_GetTxMailboxesFreeLevel(handle) == 0) {
+		//Все три ящика заняты: на шине никого нет, или она неисправна
+		if (queue->stalledSince == 0) {
+			queue->stalledSince = now;
+		} else if (now - queue->stalledSince >= CAN_STALL_MS) {
+			//Накопившиеся кадры устарели: когда шина оживёт, первыми пойдут актуальные
+			queue->dropped += queue->count;
+			queue->count = 0;
 		}
+		return;
 	}
-	if (k > 0) {
-		//		CDC_Transmit_FS(msg, k);
-//		sendToUart2(msg, k);
-		HAL_Delay(10);
+	queue->stalledSince = 0;
+	if (queue->lastSend != 0 && now - queue->lastSend < CAN_SEND_INTERVAL_MS) {
+		return;
+	}
+	CanFrame *frame = &queue->frames[queue->first];
+	CAN_TxHeaderTypeDef header;
+	header.DLC = frame->dlc;
+	header.ExtId = 0;
+	header.StdId = frame->id;
+	header.RTR = CAN_RTR_DATA;
+	header.IDE = CAN_ID_STD;
+	header.TransmitGlobalTime = DISABLE;
+	if (HAL_CAN_AddTxMessage(handle, &header, frame->data, &txMailBox) == HAL_OK) {
+		if (handle == &hcan1) {
+			//Шина автомобиля слышит этот кадр обратно: обратный канал не пересылает его приложению
+			ownFrameSent(frame->id, frame->data, frame->dlc);
+		}
+		queue->first = (queue->first + 1) & (CAN_TX_QUEUE_SIZE - 1);
+		queue->count--;
+		queue->lastSend = now;
 	}
 }
 
-void sendToUart1(char *message, int length) {
-	HAL_UART_Transmit(&huart1, message, length, 1000);
-	CDC_Transmit_FS(message, length);
+void canTransmit(void) {
+	canTransmitQueue(&hcan1, &can1Tx);
+	canTransmitQueue(&hcan2, &can2Tx);
 }
 
-void sendToUart2(char *message, int length) {
-	HAL_UART_Transmit(&huart2, message, length, 1000);
-//	USBH_CDC_Transmit(&hUsbDeviceFS, message, length);
-	CDC_Transmit_FS(message, length);
+/* ==================== Отладочный вывод ==================== */
+
+//Максимальный кусок, который передатчик читает из кольца v2 за один раз: и UART, и USB хватает
+#define LINK_TX_CHUNK 64
+
+//Кадры ждут в очереди выхода (link_v2.c)
+static LinkTx *uartLinkQueue(UART_HandleTypeDef *huart) {
+	return linkV2Output(huart->Instance == USART1 ? DEBUG_USART1 : DEBUG_UART2);
+}
+
+//Отдаёт UART следующий кусок очереди кадров v2, когда передатчик свободен
+static void uartLinkSendNext(UART_HandleTypeDef *huart) {
+	LinkTx *link = uartLinkQueue(huart);
+	if (link == 0 || link->sending != 0 || huart->gState != HAL_UART_STATE_READY) {
+		return;
+	}
+	uint16_t count = 0;
+	uint8_t *data = linkTxNext(link, &count);
+	if (count == 0) {
+		return;
+	}
+	if (count > LINK_TX_CHUNK) {
+		count = LINK_TX_CHUNK;
+	}
+	//Передатчик читает эти байты до конца отправки: очередь подвинется только в HAL_UART_TxCpltCallback
+	link->sending = count;
+	if (HAL_UART_Transmit_IT(huart, data, count) != HAL_OK) {
+		link->sending = 0;
+	}
+}
+
+//Передатчик UART закончил кусок из очереди кадров: эти байты из очереди уходят
+void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart) {
+	if (huart->Instance != USART1 && huart->Instance != USART2) {
+		return;
+	}
+	LinkTx *link = uartLinkQueue(huart);
+	if (link != 0 && link->sending != 0) {
+		linkTxConsumed(link, link->sending);
+		link->sending = 0;
+	}
+}
+
+void uartTransmit(void) {
+	uartLinkSendNext(&huart1);
+	uartLinkSendNext(&huart2);
+}
+
+/**
+ * Передача закончилась - или хост настроил устройство заново, и тогда прежних передач больше нет:
+ * ушедший кусок больше никто не читает, и можно отправлять следующее. Вызывается из прерывания USB
+ */
+void cdc_transmit_complete(void) {
+	//Закончилась передача: текстового сообщения из места или куска из очереди кадров v2 (link_v2.c)
+	LinkTx *link = linkV2Output(DEBUG_USB);
+	if (link->sending != 0) {
+		linkTxConsumed(link, link->sending);
+		link->sending = 0;
+	}
+	usbTx.sending = 0;
+	usbTx.ready = 1;
+}
+
+//Отдаёт USB следующий пакет очереди кадров v2, когда ни одна передача не идёт
+static void usbLinkSendNext(void) {
+	LinkTx *link = linkV2Output(DEBUG_USB);
+	if (!usbTx.ready || link->sending != 0) {
+		return;
+	}
+	uint16_t count = 0;
+	uint8_t *data = linkTxNext(link, &count);
+	if (count == 0) {
+		return;
+	}
+	if (count > USB_PACKET_SIZE) {
+		count = USB_PACKET_SIZE;
+	}
+	//Отмечаем кусок как уходящий до вызова: передача может закончиться и внутри него
+	link->sending = count;
+	uint8_t result = CDC_Transmit_FS(data, count);
+	if (result == USBD_BUSY) {
+		link->sending = 0;
+	} else if (result != USBD_OK) {
+		usbHostGone();
+	}
+}
+
+//Хост отключился, не дочитав: этот вывод больше не принимает, копить для него нечего; новое приложение
+//начнёт с HELLO
+static void usbHostGone(void) {
+	LinkTx *link = linkV2Output(DEBUG_USB);
+	link->sending = 0;
+	linkTxReset(link);
+	usbTx.sending = 0;
+	usbTx.ready = 0;
+	linkRxReset(&linesUsb.link);
+}
+
+//Отправляет следующий пакет - один, потому что столько вмещает одна передача
+void usbTransmit(void) {
+	usbLinkSendNext();
+}
+
+/* ==================== Самоконтроль ==================== */
+
+/**
+ * Сторожевой таймер: LSI 32 кГц с делителем 32 даёт 1 кГц, счёт до 4096 - около четырёх секунд
+ * (генератор неточный, выходит от трёх до восьми).
+ * Если основной цикл остановится, устройство перезапустится, а не замолчит.
+ * Под отладчиком таймер останавливается вместе с процессором (__HAL_DBGMCU_FREEZE_IWDG):
+ * иначе остановка в точке останова перезапускала бы плату
+ */
+static void watchdogStart(void) {
+	IWDG->KR = 0xCCCC;        //пуск
+	IWDG->KR = 0x5555;        //разрешение менять делитель и перезагрузку
+	IWDG->PR = IWDG_PR_PR_2;  //делитель 32
+	IWDG->RLR = 4095;
+	//Новые значения входят в силу через несколько тактов LSI
+	for (int guard = 0; guard < 10000 && IWDG->SR != 0; guard++) {
+	}
+	IWDG->KR = 0xAAAA;        //перезагрузка счётчика
 }
 
 void mainDoWork(int off) {
@@ -1246,12 +1049,14 @@ void mainDoWork(int off) {
 	static uint32_t lastSendArr12 = 0;
 
 	uint8_t arr1[1] = { 0x12 };
+	//Байт 0 кадра 2E4 — от состояния навигации, одинаковый с тем, что шлёт режим (mp3_worker.c, aux_worker.c)
 	uint8_t arr2[3] = { 0x80, 0x22, 0xA5 };
 	uint8_t arr3[4] = { 0x52, 0x94, 0x4A, 0x20 };
 
 	if (off == 1) {
 		arr1[0] = 0x11;
 	}
+	arr2[0] = naviSourceState();
 
 	if (absolute(HAL_GetTick() - lastSendArr3) >= 3000) {
 		sendToCan1(0x4D0, 4, arr3);
@@ -1263,27 +1068,21 @@ void mainDoWork(int off) {
 		sendToCan1(0x2E4, 3, arr2);
 		lastSendArr12 = HAL_GetTick();
 	}
-}
 
-void cdc_received_data(uint8_t *buff, uint16_t length) {
-
-	uint16_t cnt = length;
-	for (uint16_t i = length - 1; i > -1; i--) {
-		if (buff[i] == 0 || buff[i]>65000) {
-			cnt--;
-		}
+	//Возможности магнитолы, раз в секунду. Без них приборка не знает ни о телефоне, ни об устройствах доп. входа:
+	//4D4 — биты 0…3 байта 0: 1…3 — телефонный модуль есть (пункт «Телефон»), любое действительное значение — есть AUX1
+	//4DC — бит 0 с битом 2 байта 0 (биты 3 и 5) — iPod, с битом 4 (биты 3 и 7) — USB: список устройств доп. входа
+	//4D5 — биты 4…7 байта 0: 1 — текст CD доступен
+	static uint32_t lastSendCaps = 0;
+	uint8_t caps4[8] = { 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+	uint8_t capsC[8] = { 0xA8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+	uint8_t caps5[8] = { 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+	if (absolute(HAL_GetTick() - lastSendCaps) >= 1000) {
+		sendToCan1(0x4D4, 8, caps4);
+		sendToCan1(0x4DC, 8, capsC);
+		sendToCan1(0x4D5, 8, caps5);
+		lastSendCaps = HAL_GetTick();
 	}
-
-	if (cnt > 0) {
-		uint8_t nData[cnt];
-		for (int k = 0; k < cnt; k++) {
-			nData[k] = buff[k];
-		}
-
-		parseCommand(buff, length);
-		sendToUart1(buff, length);
-	}
-
 }
 /* USER CODE END 4 */
 

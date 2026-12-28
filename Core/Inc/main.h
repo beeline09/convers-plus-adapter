@@ -39,9 +39,13 @@ extern "C" {
 
 /* Exported types ------------------------------------------------------------*/
 /* USER CODE BEGIN ET */
+//Самый длинный текст, который кодируется в символы приборки: теги MP3, RDS, строка навигации (message_parser.c)
 #define USART_BUFF_SIZE 64
-#define ERROR_MESSAGE_MAX_SIZE 256
-#define DEBUG_ENABLED 1
+
+//Порты приложения (протокол v2, link_v2.c): Arduino на USART2, USB, Bluetooth на USART1
+#define DEBUG_UART2 1
+#define DEBUG_USB 2
+#define DEBUG_USART1 4
 /* USER CODE END ET */
 
 /* Exported constants --------------------------------------------------------*/
@@ -52,13 +56,12 @@ extern "C" {
 /* Exported macro ------------------------------------------------------------*/
 /* USER CODE BEGIN EM */
 extern enum MODE {
-	MODE_RADIO, MODE_MP3, MODE_AUX, MODE_BLUETOOTH, MODE_OFF
+	MODE_RADIO, MODE_MP3, MODE_AUX, MODE_BLUETOOTH, MODE_OFF,
+	//«Сырая магнитола» (номер режима 5): адаптер сам не шлёт на шину автомобиля ничего, кроме циклических кадров,
+	//заданных приложением (reverse_channel.c), и его же разовых кадров (SEND_FRAME)
+	MODE_RAW
 } mode;
 
-extern char* COMMAND_ERROR;
-char errorMessage[ERROR_MESSAGE_MAX_SIZE];
-uint8_t errorExist;
-//extern uint8_t cdc_buffer[2048];
 /* USER CODE END EM */
 
 /* Exported functions prototypes ---------------------------------------------*/
@@ -68,17 +71,22 @@ void Error_Handler(void);
 /**
  * Шина CAN1 идет в MM шину автомобиля
  */
-extern void sendToCan1(uint32_t packetId, uint8_t dlc, uint8_t aData[]);
+extern void sendToCan1(uint32_t packetId, uint8_t dlc, const uint8_t aData[]);
+//Кадр на шину автомобиля без условий: для приложения (reverse_channel.c)
+extern void sendToCan1Direct(uint32_t packetId, uint8_t dlc, const uint8_t aData[]);
+//Байт 0 кадра 2E4 — один для всех, кто его шлёт (main.c, mp3_worker.c, aux_worker.c): биты 6…7 равны 2, пока приборка ведёт
+//к цели, и 3, когда навигация выключена. Приборка по им решает, белый ли пункт «Отм.проводн.» в её меню навигации: раньше в
+//режиме MP3 уходили то 0x80 из main.c, то 0xC0 из mp3_worker.c, и пункт мигал (27.12.2026)
+extern uint8_t naviSourceState(void);
 /**
  * Шина CAN2 идет в MM шину магнитолы
  */
-extern void sendToCan2(uint32_t packetId, uint8_t dlc, uint8_t aData[]);
-HAL_StatusTypeDef checkUartData(uint8_t aData[]);
-
-void sendToUart1(char *message, int length);
-void sendToUart2(char *message, int length);
-
+extern void sendToCan2(uint32_t packetId, uint8_t dlc, const uint8_t aData[]);
 extern void cdc_received_data(uint8_t* buff, uint16_t length);
+//Одна передача в USB; буфер должен оставаться нетронутым до cdc_transmit_complete()
+extern uint8_t CDC_Transmit_FS(uint8_t* Buf, uint16_t Len);
+//Вызывается из прерывания USB, когда передача закончилась
+extern void cdc_transmit_complete(void);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/

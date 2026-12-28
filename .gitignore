@@ -1,0 +1,5 @@
+# products of the build, and the makefiles STM32CubeIDE generates for them
+/Debug/
+/Release/
+/build/
+.DS_Store

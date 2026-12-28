@@ -11,3 +11,5 @@
 
 
 #endif /* INC_AUX_WORKER_H_ */
+
+#include "main.h"

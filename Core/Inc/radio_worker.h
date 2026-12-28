@@ -7,6 +7,7 @@
 //void jobRadioModeAndFrequency();
 void jobRDS();
 void jobRadioModes();
+void clearRds();
 
 
 
