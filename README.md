@@ -34,8 +34,9 @@
 
 Нужен один из вариантов:
 
-* **STM32CubeIDE** — открыть проект `ConverPlusAdapter.ioc` (File → Import → Existing Projects), собрать (Project →
-  Build Project). Прошивка, `.bin` и `.hex` появятся в `Debug/` (или `Release/`).
+* **STM32CubeIDE — основной способ**: проект рассчитан на эту среду и собирается в ней как есть — File → Import →
+  Existing Projects into Workspace → выбрать каталог проекта → Project → Build Project. Прошивка, `.bin` и `.hex`
+  появятся в `Debug/` (или `Release/`). Проверено на свежем клоне: обе конфигурации собираются без ошибок.
 * **Терминал** — компилятор `arm-none-eabi-gcc` с newlib-nano. Он есть в «GNU Tools for STM32» (ставится вместе с
   CubeIDE) и в пакете `gcc-arm-none-eabi` Linux; у одноимённого пакета Homebrew файла `nano.specs` нет — на Mac
   компилятор CubeIDE подставляется автоматически, если среда установлена.

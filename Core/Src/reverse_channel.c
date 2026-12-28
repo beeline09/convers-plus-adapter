@@ -13,6 +13,7 @@
 
 #include "reverse_channel.h"
 #include "link_v2.h"
+#include "defs.h"        // absolute(): сравнение интервалов по HAL_GetTick()
 #include <string.h>
 
 //Действия водителя: приборка шлёт их по нажатию кнопок, и приложению они нужны все. 0x4CE - канал, которым приборка

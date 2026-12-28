@@ -2,9 +2,14 @@
 
 ## Два способа
 
-* **STM32CubeIDE**: проект `ConverPlusAdapter.ioc`; среда генерирует `Debug/` и `Release/` (макефайлы с абсолютными
-  путями — в git их нет, `.gitignore` их исключает). Конфигурация Debug — `-O0 -g3 -DDEBUG`, Release — `-Os`.
-* **`make` в корне** (тот же набор флагов, без среды): `build/<OPT>/ConverPlusAdapter.{elf,bin,hex,map}`.
+* **STM32CubeIDE — основной способ** (решение автора, 28.12.2026: «это проект для STM32 CubeIDE и он должен без
+  проблем собираться в нем»): File → Import → Existing Projects into Workspace → каталог проекта → Project → Build
+  Project. Среда сама генерирует `Debug/` и `Release/` (макефайлы с абсолютными путями — в git их нет, `.gitignore`
+  их исключает) и сама подхватывает новые файлы в `Core/`, `Drivers/`, `Middlewares/`, `USB_DEVICE/` — это записи
+  источников в `.cproject`; `fw-sim/` и `docs/` в сборку среды не попадают. Конфигурация Debug — `-O0 -g3 -DDEBUG`,
+  Release — `-Os`.
+* **`make` в корне** — дополнение для машины без среды (тот же набор флагов): `build/<OPT>/ConverPlusAdapter.{elf,bin,hex,map}`.
+  Собранное им ничего не говорит о сборке средой — её проверяют отдельно, командой ниже.
 
 Флаги общие: `-mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard --specs=nano.specs -std=gnu11
 -DUSE_HAL_DRIVER -DSTM32F407xx -ffunction-sections -fdata-sections -Wall`; линкер: `--specs=nosys.specs
@@ -12,6 +17,33 @@
 
 Источники: `Core/Src/*.c`, `Core/Startup/startup_stm32f407vetx.s`, `Drivers/STM32F4xx_HAL_Driver/Src/*.c`,
 `Middlewares/ST/STM32_USB_Device_Library/{Core,Class/CDC}/Src/*.c`, `USB_DEVICE/{App,Target}/*.c`.
+
+## Сборка самой средой без открытия окна (проверено 28.12.2026)
+
+Свежий клон с GitHub импортируется в пустое рабочее пространство и собирается обеими конфигурациями:
+
+```
+/Applications/STM32CubeIDE.app/Contents/MacOS/STM32CubeIDE --launcher.suppressErrors -nosplash \
+  -application org.eclipse.cdt.managedbuilder.core.headlessbuild -data /tmp/ide-ws \
+  -import /path/to/convers-plus-adapter -cleanBuild ConverPlusAdapter/Debug
+# затем, с тем же -data и без -import: … -cleanBuild ConverPlusAdapter/Release
+```
+
+Результат: Debug — 0 ошибок, text 54 160 + data 480, bss 17 384; Release — 0 ошибок, text 28 884 + data 472, bss 17 376.
+Предупреждения и их происхождение:
+
+* `aux_worker.c`: неиспользуемые `arr01…arr04` — эксперименты автора с закомментированными `sendToCan1`; не трогать.
+* `codetable.c:25`: `0xEFBD89` в `uint16_t` — таблица автора.
+* линкер GNU ld 13.3: «LOAD segment with RWX permissions» — стандартный скрипт CubeMX и новая проверка ld; на код
+  не влияет (при желании гасится флагом `-Wl,--no-warn-rwx-segments`).
+* `reverse_channel.c`: `implicit declaration of function 'absolute'` — было из-за отсутствующего `#include "defs.h"`
+  (28.12.2026 исправлено).
+
+**Генерация кода из `.ioc` (CubeMX).** Вся логика адаптера лежит внутри секций `USER CODE BEGIN … END` (сверено
+сравнением с первым коммитом по каждой изменённой строке сгенерированных файлов); вне секций менялось только то, что
+перегенерировала сама среда по `.ioc` автора (убран ADC1, включён `AutoBusOff` у CAN1/CAN2, подтяжка PA2/PA3) и один
+комментарий в шапке `CDC_Transmit_FS` (`usbd_cdc_if.c`). Новые файлы адаптера (`link_v2.c`, `reverse_channel.c`,
+`message_parser.c`, `*_worker.c`) среда не генерирует — при повторной генерации они остаются, но в `.ioc` их нет.
 
 ## Тулчейны, на которых проверено (28.12.2026)
 
@@ -28,7 +60,7 @@
 
 * Планируемый MCU — **STM32F105**: 64 КБ Flash, 64 КБ ОЗУ. Сейчас 29,7 КБ / 17 КБ — влезает с запасом; буферы
   под F105 не урезать.
-* `Makefile` кладётпродукты в `build/` — каталог в `.gitignore`.
+* `Makefile` кладёт продукты в `build/` — каталог в `.gitignore`.
 
 ## Прошивка платы
 
