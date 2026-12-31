@@ -663,7 +663,8 @@ void linkV2Handle(uint8_t port, const uint8_t *frame, uint16_t length) {
 		}
 		//Пока сообщение идёт по частям, свои кадры адаптера с этим id не уходят
 		appFrameTrack(read16(p), p + 3);
-		sendToCan1Direct(read16(p), p[2], p + 3);
+		if (modStreamOk(read16(p), p[2], p + 3))
+			sendToCan1Direct(read16(p), p[2], p + 3);
 		break;
 	}
 	case LINK_REQ_SEND_MSG: {

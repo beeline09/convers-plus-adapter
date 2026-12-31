@@ -55,4 +55,7 @@ int ownFrameMuted(uint32_t id);
 //Кадр приложения, собранный им самим по ISO-TP (SEND_FRAME): пока части идут, свои кадры с этим id не уходят
 void appFrameTrack(uint32_t id, const uint8_t bytes[]);
 
+//Поток пункта «Android» мода приборки (0x600…0x602) цел: false — кадр испорчен, на шину не идёт
+int modStreamOk(uint32_t id, uint8_t dlc, const uint8_t bytes[]);
+
 #endif

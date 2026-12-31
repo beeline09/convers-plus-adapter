@@ -156,6 +156,52 @@ void appFrameTrack(uint32_t id, const uint8_t bytes[]) {
 	}
 }
 
+//Потоки пункта «Android» мода приборки (FordConversPlusMod): 0x601 — начало (байт 1 — номер куска, байт 2 — сколько
+//кусков, байт 3 — вид: 1 страница, 2 иконка строки, 3 картинка страницы воспроизведения), 0x600 — кусок (байт 0 — номер),
+//0x602 — конец. Приборка доверяет тому, что приходит; адаптер не пропускает испорченное: кусок без начала или вне
+//счёта, картинку не того размера, что объявлен (ширина и высота 1…128, всего байт = ширина × высота — первый кусок
+//несёт заголовок). Испорченный поток не уходит до его конца. Остальные кадры проходят как шли.
+#define MOD_STREAM_BEGIN 0x601u
+#define MOD_STREAM_DATA 0x600u
+#define MOD_STREAM_COMMIT 0x602u
+#define MOD_STREAM_KIND_PICTURE 3u
+#define MOD_PICTURE_MAX_SIDE 128u
+static uint8_t modPieces = 0;   //кусков в открытом потоке; 0 — потока нет
+static uint8_t modKind = 0;
+static uint8_t modSeq = 0;
+static uint8_t modBad = 0;
+
+int modStreamOk(uint32_t id, uint8_t dlc, const uint8_t bytes[]) {
+	if (id < MOD_STREAM_DATA || id > MOD_STREAM_BEGIN + 1 || dlc != 8)
+		return id < MOD_STREAM_DATA || id > MOD_STREAM_BEGIN + 1;
+	if (id == MOD_STREAM_BEGIN) {
+		modPieces = bytes[2];
+		modKind = bytes[3];
+		modSeq = bytes[1];
+		modBad = modPieces < 1 || modPieces > 36 || (modKind == MOD_STREAM_KIND_PICTURE && modSeq > MOD_PICTURE_MAX_SIDE);
+		return !modBad;
+	}
+	if (modPieces == 0 || modBad)
+		return 0;
+	if (id == MOD_STREAM_DATA) {
+		if (bytes[0] >= modPieces) {
+			modBad = 1;
+			return 0;
+		}
+		if (modKind == MOD_STREAM_KIND_PICTURE && modSeq == 0 && bytes[0] == 0) {
+			uint16_t w = bytes[1], h = bytes[2], total = (uint16_t) ((bytes[3] << 8) | bytes[4]);
+			if (w == 0 || h == 0 || w > MOD_PICTURE_MAX_SIDE || h > MOD_PICTURE_MAX_SIDE
+					|| (uint32_t) w * h != total) {
+				modBad = 1;
+				return 0;
+			}
+		}
+		return 1;
+	}
+	modPieces = 0;
+	return 1;
+}
+
 //Циклические кадры приложения: оно изображает любую магнитолу (Blaupunkt с навигацией и телефоном,
 //USB/Bluetooth-модуль), а адаптер держит периоды: по USB и Bluetooth они зависели бы от линии, а приборка ждёт
 //кадры вовремя. Кадры идут в любом режиме; там, где кадр задан, собственный кадр адаптера с этим id не уходит
